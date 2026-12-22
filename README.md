@@ -7,6 +7,14 @@ A single container that acts as one network device and sends real RADIUS and TAC
 
 ClearPass matches the device by the source address of the packet plus the shared secret. NAS-IP-Address is only an attribute inside the request.
 
+<img src="images/page.png" width="840" alt="The page. ClearPass is on the left and the tape is on the right.">
+
+<img src="images/wireless-mac.png" width="720" alt="A wireless MAC-auth request.">
+
+<img src="images/teap.png" width="720" alt="A TEAP request. The machine certificate is the computer and the user certificate is the person.">
+
+<img src="images/tape.png" width="640" alt="The tape opened. A line is the result and the request name. Sent and Received are inside.">
+
 ## Quick start
 
 On ClearPass, add one network device for the address these packets will come from. Use the same RADIUS secret and TACACS+ key you will type on the page.
