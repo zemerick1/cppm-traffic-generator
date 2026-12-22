@@ -79,7 +79,11 @@
     <aside class="sheet tape-sheet" aria-labelledby="tape-heading">
       <div class="section-head">
         <h2 id="tape-heading">The tape</h2>
-        <p id="tally" class="tally"></p>
+        <div class="tape-actions">
+          <p id="tally" class="tally"></p>
+          <button id="capture-download" type="button" disabled title="RADIUS and TACACS+ packets this process sent and received. An 802.1X login is several Access-Requests.">Download capture</button>
+          <button id="capture-clear" class="quiet" type="button" disabled>Clear capture</button>
+        </div>
       </div>
       <div id="tape" class="tape">
         <p id="tape-empty" class="empty">Nothing sent yet. Play runs every ticked beat. Send drops one request in without stopping the show.</p>

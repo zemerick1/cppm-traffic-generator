@@ -5,12 +5,14 @@ import hmac
 import socket
 import struct
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 
+import capture
 import certs
 import coa
 import peap
@@ -242,19 +244,23 @@ class EapConfigTests(unittest.TestCase):
         }
         cue = radius.with_nas_ip(target, original)
         self.assertEqual(original['nasIp'], '')
-        self.assertEqual(cue['nasIp'], '192.168.1.54')
+        # The address is whichever one this host uses to reach the target.
+        # Pinning the lab's 192.168.1.54 fails on any other route, including CI.
+        self.assertTrue(cue['nasIp'])
+        self.assertFalse(cue['nasIp'].startswith('127.'))
         packet, _ = radius.build_access_request('lab-secret', cue, radius.identity_for(cue))
         attrs = dict(radius.parse_attributes(packet))
-        self.assertEqual(attrs[radius.ATTR_NAS_IP], socket.inet_aton('192.168.1.54'))
+        self.assertEqual(attrs[radius.ATTR_NAS_IP], socket.inet_aton(cue['nasIp']))
 
     def test_eapol_sends_this_host_when_nas_ip_is_empty(self):
         target = {'host': '192.168.1.10', 'radiusPort': 1812, 'radiusSecret': 'lab-secret', 'timeoutMs': 8000}
         cue = {'method': 'peap', 'nasIp': '', 'nasPortType': 19, 'serviceType': 1, 'framedMtu': 1200}
         found = peap.wire_nas_ip(target, cue)
-        self.assertEqual(found, '192.168.1.54')
+        self.assertTrue(found)
+        self.assertFalse(found.startswith('127.'))
         args = peap._arguments(target, cue, {'calling': '28-DE-65-BA-43-E4', 'called': '', 'apMac': ''}, '/tmp/eap.conf')
         nas = [args[index + 1] for index, item in enumerate(args) if item == '-N' and args[index + 1].startswith('4:x:')]
-        self.assertEqual(nas, ['4:x:' + socket.inet_aton('192.168.1.54').hex()])
+        self.assertEqual(nas, ['4:x:' + socket.inet_aton(found).hex()])
         extras = [args[index + 1] for index, item in enumerate(args) if item == '-N']
         self.assertIn('5:d:0', extras)
         stamps = [item for item in extras if item.startswith('55:d:')]
@@ -656,6 +662,221 @@ class CoaTests(unittest.TestCase):
         finally:
             coa.configure('', 0, False, None)
             self.assertFalse(coa.status()['listening'])
+
+
+def _ones_sum(data: bytes) -> int:
+    if len(data) % 2:
+        data += b'\x00'
+    total = 0
+    for i in range(0, len(data), 2):
+        total += (data[i] << 8) | data[i + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return total
+
+
+def _frames(blob: bytes) -> list:
+    assert blob[:4] == b'\xd4\xc3\xb2\xa1'
+    offset = 24
+    frames = []
+    while offset + 16 <= len(blob):
+        _sec, _usec, included, _orig = struct.unpack_from('<IIII', blob, offset)
+        offset += 16
+        frames.append(blob[offset:offset + included])
+        offset += included
+    return frames
+
+
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        capture.clear()
+
+    def test_empty_file_is_a_classic_pcap_header(self):
+        blob = capture.build()
+        self.assertEqual(len(blob), 24)
+        magic, major, minor, _zone, _sig, snap, link = struct.unpack_from('<IHHiIII', blob)
+        self.assertEqual(magic, 0xA1B2C3D4)
+        self.assertEqual((major, minor), (2, 4))
+        self.assertEqual(snap, 65535)
+        self.assertEqual(link, 101)
+
+    def test_udp_frame_carries_the_radius_bytes(self):
+        payload = b'\x01\x07' + b'\x00\x14' + b'R' * 16
+        capture.note('192.168.1.54', 44000, '192.168.1.10', 1812, payload)
+        frames = _frames(capture.build())
+        self.assertEqual(len(frames), 1)
+        frame = frames[0]
+        self.assertEqual(frame[0], 0x45)
+        self.assertEqual(frame[9], 17)
+        self.assertIn(_ones_sum(frame[:20]), (0xFFFF, 0))
+        self.assertEqual(socket.inet_ntoa(frame[12:16]), '192.168.1.54')
+        self.assertEqual(socket.inet_ntoa(frame[16:20]), '192.168.1.10')
+        src, dst, length, checksum = struct.unpack_from('!HHHH', frame, 20)
+        self.assertEqual((src, dst, length, checksum), (44000, 1812, 8 + len(payload), 0))
+        self.assertEqual(frame[28:], payload)
+
+    def test_tcp_frames_on_one_flow_advance_the_sequence(self):
+        capture.note('192.168.1.54', 51000, '192.168.1.10', 49, b'abc', 'tcp')
+        capture.note('192.168.1.54', 51000, '192.168.1.10', 49, b'de', 'tcp')
+        frames = _frames(capture.build())
+        self.assertEqual(frames[0][9], 6)
+        seq1 = struct.unpack_from('!I', frames[0], 24)[0]
+        seq2 = struct.unpack_from('!I', frames[1], 24)[0]
+        self.assertEqual(seq1, 1)
+        self.assertEqual(seq2, 4)
+        self.assertEqual(frames[0][40:], b'abc')
+        self.assertEqual(frames[1][40:], b'de')
+        pseudo = socket.inet_aton('192.168.1.54') + socket.inet_aton('192.168.1.10')
+        for frame in frames:
+            tcp_and_payload = frame[20:]
+            header = pseudo + struct.pack('!BBH', 0, 6, len(tcp_and_payload)) + tcp_and_payload
+            self.assertIn(_ones_sum(header), (0xFFFF, 0))
+
+    def test_oldest_packets_drop_and_clear_empties_the_file(self):
+        capture.note('10.0.0.1', 1, '10.0.0.2', 2, b'\xaaFIRST')
+        for n in range(capture._KEEP):
+            capture.note('10.0.0.1', 1, '10.0.0.2', 2, b'\xbb' + n.to_bytes(2, 'big'))
+        self.assertEqual(capture.count(), capture._KEEP)
+        blob = capture.build()
+        self.assertNotIn(b'\xaaFIRST', blob)
+        self.assertIn(b'\xbb' + (capture._KEEP - 1).to_bytes(2, 'big'), blob)
+        capture.clear()
+        self.assertEqual(capture.count(), 0)
+        self.assertEqual(len(capture.build()), 24)
+
+    def test_a_bad_address_still_keeps_the_payload(self):
+        capture.note('not-an-ip', 1, 'also-bad', 2, b'hi')
+        frames = _frames(capture.build())
+        self.assertEqual(frames[0][28:], b'hi')
+        self.assertEqual(frames[0][12:20], b'\x00' * 8)
+
+    def test_radius_exchange_records_both_directions(self):
+        ready = threading.Event()
+        holder = {}
+
+        def serve():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(('127.0.0.1', 0))
+            holder['port'] = sock.getsockname()[1]
+            ready.set()
+            data, addr = sock.recvfrom(4096)
+            reply = bytearray(data)
+            reply[0] = 2
+            sock.sendto(reply, addr)
+            sock.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(2))
+        packet = b'\x01\x09\x00\x14' + b'\x11' * 16
+        reply = radius._exchange('127.0.0.1', holder['port'], packet, 2)
+        thread.join(2)
+        frames = _frames(capture.build())
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[0][28:], packet)
+        self.assertEqual(frames[1][28:], reply)
+        self.assertEqual(socket.inet_ntoa(frames[0][12:16]), '127.0.0.1')
+        self.assertEqual(socket.inet_ntoa(frames[0][16:20]), '127.0.0.1')
+        self.assertEqual(socket.inet_ntoa(frames[1][16:20]), '127.0.0.1')
+        self.assertEqual(struct.unpack_from('!H', frames[0], 22)[0], holder['port'])
+
+    def test_coa_listener_records_the_request_and_the_ack(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-FF', 'label': 'Wireless'})
+        coa.configure('lab-secret', 0, True, None)
+        port = coa.status()['port']
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [coa._attr(31, b'AA-BB-CC-DD-EE-FF')])
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(2)
+            sock.sendto(packet, ('127.0.0.1', port))
+            reply, _addr = sock.recvfrom(4096)
+        finally:
+            sock.close()
+        self.assertEqual(reply[0], coa.COA_ACK)
+        frames = _frames(capture.build())
+        payloads = [frame[28:] for frame in frames]
+        self.assertIn(packet, payloads)
+        self.assertIn(reply, payloads)
+        for frame in frames:
+            self.assertNotEqual(socket.inet_ntoa(frame[12:16]), '0.0.0.0')
+            self.assertNotEqual(socket.inet_ntoa(frame[16:20]), '0.0.0.0')
+
+    def test_tacacs_connection_records_the_tcp_bytes(self):
+        ready = threading.Event()
+        holder = {}
+
+        def serve():
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            holder['port'] = listener.getsockname()[1]
+            ready.set()
+            conn, _addr = listener.accept()
+            got = b''
+            while len(got) < 12:
+                got += conn.recv(64)
+            length = struct.unpack('!I', got[8:12])[0]
+            while len(got) < 12 + length:
+                got += conn.recv(64)
+            conn.sendall(got)
+            conn.close()
+            listener.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(2))
+        body = b'login'
+        packet = tacacs._header(0xC0, 1, 1, 7, body) + body
+        conn = tacacs._Conn('127.0.0.1', holder['port'], b'lab', 2)
+        try:
+            conn.send(packet)
+            raw = conn.read()
+        finally:
+            conn.close()
+        thread.join(2)
+        self.assertEqual(raw, packet)
+        frames = _frames(capture.build())
+        self.assertEqual([frame[40:] for frame in frames], [packet, packet])
+        self.assertEqual(frames[0][9], 6)
+        self.assertEqual(struct.unpack_from('!H', frames[0], 22)[0], holder['port'])
+        self.assertEqual(struct.unpack_from('!I', frames[1], 28)[0], 1 + len(packet))
+
+    def test_eap_relay_records_the_access_request_and_the_accept(self):
+        ready = threading.Event()
+        holder = {}
+
+        def serve():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(('127.0.0.1', 0))
+            holder['port'] = sock.getsockname()[1]
+            ready.set()
+            data, addr = sock.recvfrom(4096)
+            holder['got'] = data
+            reply = bytearray(data)
+            reply[0] = 2
+            sock.sendto(reply, addr)
+            sock.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(2))
+        relay = peap._RadiusRelay('127.0.0.1', holder['port'])
+        packet = b'\x01\x09\x00\x14' + b'\x22' * 16
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            client.settimeout(2)
+            client.sendto(packet, ('127.0.0.1', relay.port))
+            answer = client.recv(4096)
+        finally:
+            client.close()
+            relay.close()
+        thread.join(2)
+        self.assertEqual(answer[0], 2)
+        self.assertEqual(holder['got'], packet)
+        frames = _frames(capture.build())
+        self.assertEqual([frame[28:] for frame in frames], [packet, bytes(answer)])
+        self.assertEqual(socket.inet_ntoa(frames[0][12:16]), '127.0.0.1')
+        self.assertEqual(struct.unpack_from('!H', frames[0], 22)[0], holder['port'])
 
 
 if __name__ == '__main__':

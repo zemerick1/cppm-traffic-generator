@@ -13,6 +13,7 @@ On ClearPass, add one network device for the address these packets will come fro
 
 ```bash
 git clone https://github.com/zemerick1/cppm-traffic-generator.git
+cd cppm-traffic-generator
 docker compose up --build
 ```
 
@@ -65,6 +66,10 @@ On a Linux VM the compose file uses host networking. A published UDP port stays 
 
 The tape line is the ACK or NAK. Open it to see what ClearPass sent and what this host answered. Disconnect forgets the session. A bounce or role change keeps it. Reauthorize needs a role in Filter-Id. Uncheck Listen for CoA to close the port.
 
+## Packet capture
+
+Download capture on the tape saves a pcap. Each request is appended. Send one request and download it when you want that exchange by itself.
+
 ## Timers
 
 Timeout, seconds is how long one exchange waits for a reply. The default is 8. It is sent when you press Play or Update. The every box on a request is how often Play starts a new attempt. TACACS+ defaults to 20 seconds and wireless RADIUS to 8. The shortest interval is 3 seconds.
@@ -73,4 +78,4 @@ Play captures the sheet when you press it. Update sends the edited sheet into a 
 
 ## TODO
 
-RadSec, packet capture, TACACS+ single-connect, and unencrypted TACACS+ bodies. MPSK on ClearPass is a MAC-auth result. This does not run a WPA handshake.
+RadSec, TACACS+ single-connect, and unencrypted TACACS+ bodies. MPSK on ClearPass is a MAC-auth result. This does not run a WPA handshake.
