@@ -36,20 +36,24 @@ def snapshot() -> list:
         return list(_packets)
 
 
-def facing(peer: str) -> str:
+def facing(peer: str, port: int = 1) -> str:
     """Address this host uses to reach peer.
 
     getsockname on an unconnected UDP socket stays 0.0.0.0 after sendto.
     A CoA socket bound to 0.0.0.0 does the same. Connecting a spare socket
-    asks the route table and sends nothing.
+    asks the route table and sends nothing. A hostname is resolved the
+    same way. The port does not matter for an ordinary route.
     """
-    try:
-        socket.inet_aton(str(peer))
-    except OSError:
+    host = str(peer or '').strip()
+    if not host:
         return '0.0.0.0'
+    try:
+        probe_port = int(port) or 1
+    except (TypeError, ValueError):
+        probe_port = 1
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        probe.connect((str(peer), 1))
+        probe.connect((host, probe_port))
         found = probe.getsockname()[0]
     except OSError:
         return '0.0.0.0'

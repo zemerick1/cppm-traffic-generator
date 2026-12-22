@@ -479,14 +479,15 @@ def wire_nas_ip(target: dict, cue: dict) -> str:
     host = (target.get('host') or '').strip()
     if not host:
         return ''
-    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        probe.connect((host, int(target.get('radiusPort') or 1812)))
-        found = probe.getsockname()[0]
-    except OSError:
+        port = int(target.get('radiusPort') or 1812)
+    except (TypeError, ValueError):
+        port = 1812
+    found = capture.facing(host, port)
+    if not found or found == '0.0.0.0':
         return ''
-    finally:
-        probe.close()
+    # eapol_test would otherwise advertise 127.0.0.1 as the NAD. Omit the
+    # attribute and ClearPass uses the source address of the packet.
     if found.startswith('127.') and not host.startswith('127.'):
         return ''
     return found

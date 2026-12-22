@@ -244,19 +244,23 @@ class EapConfigTests(unittest.TestCase):
         }
         cue = radius.with_nas_ip(target, original)
         self.assertEqual(original['nasIp'], '')
-        self.assertEqual(cue['nasIp'], '192.168.1.54')
+        # The address is whichever one this host uses to reach the target.
+        # Pinning the lab's 192.168.1.54 fails on any other route, including CI.
+        self.assertTrue(cue['nasIp'])
+        self.assertFalse(cue['nasIp'].startswith('127.'))
         packet, _ = radius.build_access_request('lab-secret', cue, radius.identity_for(cue))
         attrs = dict(radius.parse_attributes(packet))
-        self.assertEqual(attrs[radius.ATTR_NAS_IP], socket.inet_aton('192.168.1.54'))
+        self.assertEqual(attrs[radius.ATTR_NAS_IP], socket.inet_aton(cue['nasIp']))
 
     def test_eapol_sends_this_host_when_nas_ip_is_empty(self):
         target = {'host': '192.168.1.10', 'radiusPort': 1812, 'radiusSecret': 'lab-secret', 'timeoutMs': 8000}
         cue = {'method': 'peap', 'nasIp': '', 'nasPortType': 19, 'serviceType': 1, 'framedMtu': 1200}
         found = peap.wire_nas_ip(target, cue)
-        self.assertEqual(found, '192.168.1.54')
+        self.assertTrue(found)
+        self.assertFalse(found.startswith('127.'))
         args = peap._arguments(target, cue, {'calling': '28-DE-65-BA-43-E4', 'called': '', 'apMac': ''}, '/tmp/eap.conf')
         nas = [args[index + 1] for index, item in enumerate(args) if item == '-N' and args[index + 1].startswith('4:x:')]
-        self.assertEqual(nas, ['4:x:' + socket.inet_aton('192.168.1.54').hex()])
+        self.assertEqual(nas, ['4:x:' + socket.inet_aton(found).hex()])
         extras = [args[index + 1] for index, item in enumerate(args) if item == '-N']
         self.assertIn('5:d:0', extras)
         stamps = [item for item in extras if item.startswith('55:d:')]
