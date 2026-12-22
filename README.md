@@ -12,6 +12,7 @@ ClearPass matches the device by the source address of the packet plus the shared
 On ClearPass, add one network device for the address these packets will come from. Use the same RADIUS secret and TACACS+ key you will type on the page.
 
 ```bash
+git clone https://github.com/zemerick1/cppm-traffic-generator.git
 docker compose up --build
 ```
 
