@@ -709,7 +709,7 @@ function radiusBody(cue) {
       el('label', { class: 'check' }, [accounting, 'Accounting start after an accept']),
     ]),
     el('p', { class: 'note' }, [
-      'Called-Station-Id is the AP MAC with no separators. The SSID is Aruba-Essid-Name, not stuck on the end of Called-Station-Id. NAS-IP is an attribute. ClearPass still sees this container.',
+      'Called-Station-Id is the AP MAC with no separators. The SSID is Aruba-Essid-Name, not stuck on the end of Called-Station-Id. Leave NAS-IP-Address empty. Empty is sent as this host. On 802.1X, eapol_test would otherwise tell ClearPass the NAD is 127.0.0.1.',
     ]),
   ]);
 
@@ -1038,25 +1038,48 @@ function verdict(result) {
   return result || '';
 }
 
-function renderHit(event) {
-  const rest = [event.username, event.detail].filter(Boolean).join(' · ');
-  const attrs = Array.isArray(event.attributes) ? event.attributes : [];
-  const row = el('div', { class: 'hit hit-' + (event.result || '') }, [
-    el('span', { class: 'when' }, [clock(event)]),
-    el('span', { class: 'verdict' }, [verdict(event.result)]),
-    el('span', { class: 'what' }, [event.cue || '']),
-    el('span', { class: 'rest' }, [rest]),
-  ]);
-  if (!attrs.length) return row;
-  row.classList.add('expandable');
-  row.tabIndex = 0;
-  const panel = el('dl', { class: 'reply' });
-  attrs.forEach((attr) => {
-    panel.append(el('div', {}, [
+function attributeList(attributes) {
+  const list = el('dl', { class: 'attrs' });
+  (attributes || []).forEach((attr) => {
+    list.append(el('div', {}, [
       el('dt', {}, [attr.name || '']),
       el('dd', {}, [attr.value == null ? '' : String(attr.value)]),
     ]));
   });
+  return list;
+}
+
+function packetFold(title, packets) {
+  const fold = el('details', { class: 'fold', open: '' });
+  fold.append(el('summary', {}, [title]));
+  packets.forEach((packet) => {
+    if (packet.label) fold.append(el('p', { class: 'fold-label' }, [packet.label]));
+    fold.append(attributeList(packet.attributes));
+  });
+  const keep = (ev) => ev.stopPropagation();
+  fold.addEventListener('click', keep);
+  fold.addEventListener('keydown', keep);
+  return fold;
+}
+
+function renderHit(event) {
+  const sent = Array.isArray(event.sent) ? event.sent : [];
+  const received = Array.isArray(event.received) ? event.received : [];
+  const legacy = !sent.length && !received.length && Array.isArray(event.attributes) ? event.attributes : [];
+  const detail = [event.username, event.detail].filter(Boolean).join(' · ');
+  const row = el('div', { class: 'hit hit-' + (event.result || '') }, [
+    el('span', { class: 'when' }, [clock(event)]),
+    el('span', { class: 'verdict' }, [verdict(event.result)]),
+    el('span', { class: 'what' }, [event.cue || '']),
+  ]);
+  if (!sent.length && !received.length && !legacy.length && !detail) return row;
+  row.classList.add('expandable');
+  row.tabIndex = 0;
+  const panel = el('div', { class: 'reply' });
+  if (detail) panel.append(el('p', { class: 'hit-detail' }, [detail]));
+  if (sent.length) panel.append(packetFold('Sent', sent));
+  if (received.length) panel.append(packetFold('Received', received));
+  else if (legacy.length) panel.append(packetFold('Received', [{ label: '', attributes: legacy }]));
   row.append(panel);
   const toggle = () => row.classList.toggle('open');
   row.addEventListener('click', toggle);

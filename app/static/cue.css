@@ -429,17 +429,40 @@ h2 {
   border-top: 1px solid var(--hair);
 }
 
-.hit.open .reply { display: grid; gap: 3px; }
+.hit.open .reply { display: block; }
 
-.reply div {
+.hit-detail {
+  margin: 0 0 8px;
+  font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
+  font-size: 13px;
+}
+
+.fold { margin-top: 6px; }
+
+.fold summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.fold-label {
+  margin: 8px 0 2px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.attrs div {
   display: grid;
   grid-template-columns: minmax(11rem, 16rem) minmax(0, 1fr);
   gap: 8px;
+  padding: 2px 0;
 }
 
-.reply dt { font-weight: 650; }
+.attrs dt { font-weight: 650; }
 
-.reply dd {
+.attrs dd {
   margin: 0;
   font-family: Consolas, "Cascadia Mono", ui-monospace, monospace;
   overflow-wrap: anywhere;

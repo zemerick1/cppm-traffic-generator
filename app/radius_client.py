@@ -2,14 +2,15 @@
 
 Speaks PAP, CHAP, and accounting. PEAP is handed to eapol_test. The packet
 source address is whatever address this process uses to reach ClearPass, which
-is the network device ClearPass will accept. NAS-IP-Address is only an
-attribute inside the request.
+is the network device ClearPass will accept. CoA is sent to NAS-IP-Address
+when that attribute is present, and to the source address otherwise.
 """
 
 import hashlib
 import hmac
 import json
 import os
+import re
 import socket
 import struct
 import time
@@ -36,7 +37,11 @@ ATTR_CALLED_STATION = 30
 ATTR_CALLING_STATION = 31
 ATTR_NAS_IDENTIFIER = 32
 ATTR_ACCT_STATUS = 40
+ATTR_ACCT_DELAY = 41
+ATTR_ACCT_AUTHENTIC = 45
 ATTR_ACCT_SESSION_ID = 44
+ATTR_ACCT_SESSION_TIME = 46
+ATTR_EVENT_TIMESTAMP = 55
 ATTR_CHAP_CHALLENGE = 60
 ATTR_NAS_PORT_TYPE = 61
 ATTR_MESSAGE_AUTH = 80
@@ -164,6 +169,21 @@ CODE_NAMES = {
     ACCOUNTING_RESPONSE: 'accounting',
 }
 
+PACKET_LABELS = {
+    1: 'Access-Request',
+    2: 'Access-Accept',
+    3: 'Access-Reject',
+    4: 'Accounting-Request',
+    5: 'Accounting-Response',
+    11: 'Access-Challenge',
+    40: 'Disconnect-Request',
+    41: 'Disconnect-ACK',
+    42: 'Disconnect-NAK',
+    43: 'CoA-Request',
+    44: 'CoA-ACK',
+    45: 'CoA-NAK',
+}
+
 
 def encrypt_password(secret: bytes, authenticator: bytes, password: str) -> bytes:
     """RFC 2865 User-Password hiding. Password is padded with NULs to 16."""
@@ -208,6 +228,21 @@ def _string(attr_type: int, text: str) -> bytes:
 
 def _integer(attr_type: int, number: int) -> bytes:
     return _attr(attr_type, struct.pack('!I', int(number)))
+
+
+def aruba_attributes(cue: dict, identity: dict) -> list:
+    """Aruba VSAs a controller adds to both the access request and accounting.
+
+    Essid-Name is how ClearPass fills the session SSID. Port-Identifier is the
+    AP MAC. Neither is invented when the sheet does not have the value.
+    """
+    found = []
+    if cue.get('ssid'):
+        found.append(vendor_string(ARUBA, ARUBA_ESSID, cue['ssid']))
+    ap = (identity or {}).get('apMac') or ''
+    if ap:
+        found.append(vendor_string(ARUBA, ARUBA_PORT_ID, format_mac(ap, 'AA:BB:CC:DD:EE:FF')))
+    return found
 
 
 def vendor_string(vendor: int, vendor_type: int, text: str) -> bytes:
@@ -316,12 +351,13 @@ def summarize_reply(packet: bytes) -> dict:
         'vlan': '',
         'filter_id': '',
         'class': b'',
+        'classes': [],
         'role_line': '',
         'attributes': [],
     }
     for attr_type, value in parse_attributes(packet):
         if attr_type == ATTR_CLASS:
-            summary['class'] = value
+            summary['classes'].append(value)
         if attr_type in _QUIET_REPLY:
             continue
         if attr_type == ATTR_VENDOR:
@@ -329,7 +365,69 @@ def summarize_reply(packet: bytes) -> dict:
             continue
         spec = _spec_by_id(0, attr_type)
         _remember(summary, spec, value, f'Attribute-{attr_type}')
+    # ClearPass correlates the auth request to the accounting session by
+    # echoing every Class attribute, in order. The Guest id is usually only
+    # one of them, so keep that one where the session list can read it.
+    for value in summary['classes']:
+        if _CLASS_ID.search(value):
+            summary['class'] = value
+            break
+    else:
+        if summary['classes']:
+            summary['class'] = summary['classes'][-1]
     return summary
+
+
+_CLASS_ID = re.compile(rb'R[0-9A-Fa-f]{6,}-[0-9A-Fa-f]{2}-[0-9A-Fa-f]{6,}')
+
+
+def attribute_view(packet: bytes) -> list:
+    """Attributes for the tape. The password is marked hidden and never decoded."""
+    summary = {'attributes': [], 'role': '', 'role_line': '', 'vlan': '', 'filter_id': '', 'reply': ''}
+    for attr_type, value in parse_attributes(packet):
+        if attr_type == ATTR_USER_PASSWORD:
+            summary['attributes'].append({'name': 'User-Password', 'value': 'hidden'})
+            continue
+        if attr_type == ATTR_CHAP_PASSWORD:
+            summary['attributes'].append({'name': 'CHAP-Password', 'value': 'hidden'})
+            continue
+        if attr_type == ATTR_MESSAGE_AUTH:
+            summary['attributes'].append({'name': 'Message-Authenticator', 'value': 'present'})
+            continue
+        if attr_type == 79:
+            summary['attributes'].append({'name': 'EAP-Message', 'value': f'{len(value)} bytes'})
+            continue
+        if attr_type == ATTR_CHAP_CHALLENGE:
+            continue
+        if attr_type == ATTR_VENDOR:
+            _vendor_lines(summary, value)
+            continue
+        spec = _spec_by_id(0, attr_type)
+        _remember(summary, spec, value, f'Attribute-{attr_type}')
+    return summary['attributes']
+
+
+def exchange_side(packet: bytes, label: str = '') -> dict:
+    """One packet on the tape: a title and the attributes worth reading."""
+    if not packet:
+        return {'label': label or 'RADIUS', 'attributes': []}
+    return {
+        'label': label or PACKET_LABELS.get(packet[0], 'RADIUS'),
+        'attributes': attribute_view(packet),
+    }
+
+
+def new_session_id() -> str:
+    """The Acct-Session-Id a NAS puts on the access request and on accounting."""
+    return f'cue-{int(time.time())}-{os.urandom(3).hex()}'
+
+
+def _class_values(class_attr) -> list:
+    if isinstance(class_attr, (bytes, bytearray)):
+        return [bytes(class_attr)] if class_attr else []
+    if isinstance(class_attr, (list, tuple)):
+        return [bytes(item) for item in class_attr if item]
+    return []
 
 
 def format_mac(mac: str, style: str) -> str:
@@ -363,7 +461,48 @@ def _build_packet(code: int, identifier: int, authenticator: bytes, attributes: 
     return bytes(packet)
 
 
-def build_access_request(secret: str, cue: dict, identity: dict) -> tuple[bytes, bytes]:
+def wire_nas_ip(target: dict, cue: dict) -> str:
+    """NAS-IP-Address to put on the request when the field is blank.
+
+    ClearPass uses this attribute as the NAD. eapol_test inserts 127.0.0.1
+    unless attribute 4 is already present, so EAP has to override it. MAC-auth,
+    PAP, and CHAP used to omit the attribute. Access Tracker then enabled
+    RADIUS Dynamic Authorization for the EAP request and left the MAC request
+    without it. A blank field becomes the address this host uses to reach
+    ClearPass. An address the operator typed is sent as-is.
+    """
+    chosen = (cue.get('nasIp') or '').strip()
+    if chosen:
+        return chosen
+    host = (target.get('host') or '').strip()
+    if not host:
+        return ''
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect((host, int(target.get('radiusPort') or 1812)))
+        found = probe.getsockname()[0]
+    except OSError:
+        return ''
+    finally:
+        probe.close()
+    if found.startswith('127.') and not host.startswith('127.'):
+        return ''
+    return found
+
+
+def with_nas_ip(target: dict, cue: dict) -> dict:
+    """Return cue, or a copy whose nasIp is the address on the wire."""
+    if (cue.get('nasIp') or '').strip():
+        return cue
+    found = wire_nas_ip(target, cue)
+    if not found:
+        return cue
+    copied = dict(cue)
+    copied['nasIp'] = found
+    return copied
+
+
+def build_access_request(secret: str, cue: dict, identity: dict, session_id: str = '') -> tuple[bytes, bytes]:
     """Return (packet, class-less request authenticator)."""
     secret_b = secret.encode('utf-8')
     authenticator = os.urandom(16)
@@ -393,10 +532,14 @@ def build_access_request(secret: str, cue: dict, identity: dict) -> tuple[bytes,
     if cue.get('nasIdentifier'):
         attributes.append(_string(ATTR_NAS_IDENTIFIER, cue['nasIdentifier']))
     attributes.append(_integer(ATTR_NAS_PORT_TYPE, int(cue.get('nasPortType') or 19)))
-    if cue.get('ssid'):
-        attributes.append(vendor_string(ARUBA, ARUBA_ESSID, cue['ssid']))
-    if identity.get('apMac'):
-        attributes.append(vendor_string(ARUBA, ARUBA_PORT_ID, format_mac(identity['apMac'], 'AA:BB:CC:DD:EE:FF')))
+    # Switch CoA templates require this and fill it from the request. Without
+    # it ClearPass will not send Disconnect.
+    attributes.append(_integer(ATTR_EVENT_TIMESTAMP, int(time.time())))
+    # The same id goes on the Accounting-Request. Access Tracker joins the
+    # two on it, and Change Status stays disabled when the auth row has none.
+    if session_id:
+        attributes.append(_string(ATTR_ACCT_SESSION_ID, session_id))
+    attributes.extend(aruba_attributes(cue, identity))
     attributes.extend(extra_attributes(cue))
 
     packet = bytearray(_build_packet(ACCESS_REQUEST, identifier, authenticator, attributes))
@@ -404,24 +547,39 @@ def build_access_request(secret: str, cue: dict, identity: dict) -> tuple[bytes,
     return bytes(packet), authenticator
 
 
-def build_accounting(secret: str, cue: dict, identity: dict, session_id: str, class_attr: bytes) -> bytes:
+def build_accounting(secret: str, cue: dict, identity: dict, session_id: str, class_attr, status: int = 1, session_time: int | None = None) -> bytes:
     secret_b = secret.encode('utf-8')
     identifier = os.urandom(1)[0]
     attributes = [
         _attr(ATTR_MESSAGE_AUTH, b'\x00' * 16),
         _string(ATTR_USER_NAME, identity['username']),
-        _integer(ATTR_ACCT_STATUS, 1),
+        _integer(ATTR_ACCT_STATUS, int(status)),
         _string(ATTR_ACCT_SESSION_ID, session_id),
+        _integer(ATTR_ACCT_AUTHENTIC, 1),
+        _integer(ATTR_ACCT_DELAY, 0),
+        _integer(ATTR_EVENT_TIMESTAMP, int(time.time())),
     ]
+    if session_time is not None:
+        attributes.append(_integer(ATTR_ACCT_SESSION_TIME, int(session_time)))
     if cue.get('nasIp'):
         attributes.append(_attr(ATTR_NAS_IP, socket.inet_aton(cue['nasIp'])))
     if identity.get('calling'):
         attributes.append(_string(ATTR_CALLING_STATION, identity['calling']))
+    if identity.get('called'):
+        attributes.append(_string(ATTR_CALLED_STATION, identity['called']))
     if cue.get('nasIdentifier'):
         attributes.append(_string(ATTR_NAS_IDENTIFIER, cue['nasIdentifier']))
+    attributes.append(_integer(ATTR_NAS_PORT, int(cue.get('nasPort') or 0)))
     attributes.append(_integer(ATTR_NAS_PORT_TYPE, int(cue.get('nasPortType') or 19)))
-    if class_attr:
-        attributes.append(_attr(ATTR_CLASS, class_attr))
+    attributes.append(_integer(ATTR_SERVICE_TYPE, int(cue.get('serviceType') or 1)))
+    for value in _class_values(class_attr):
+        attributes.append(_attr(ATTR_CLASS, value))
+    # Active Sessions is built from accounting. A Framed-IP-Address that was
+    # only on the Access-Request never reaches the session ClearPass uses for CoA.
+    # Repeat the Aruba VSAs the access request already sent. A controller
+    # includes them on the accounting start as well.
+    attributes.extend(aruba_attributes(cue, identity))
+    attributes.extend(extra_attributes(cue))
     # ClearPass follows FreeRADIUS rad_verify. For an Accounting-Request it
     # zeros the Request Authenticator before the HMAC, so the
     # Message-Authenticator covers a packet whose authenticator is still
@@ -451,7 +609,11 @@ def identity_for(cue: dict) -> dict:
             calling = format_mac(random_mac(), style)
         else:
             calling = format_mac(cue.get('clientMac') or '', style) if cue.get('clientMac') else ''
-    called = format_mac(ap, 'AABBCCDDEEFF') if ap else ''
+    # Called-Station-Id is the AP MAC with no separators. The SSID is
+    # Aruba-Essid-Name. OneView's Home-Net request sends 5E6A167BA591.
+    called = ''
+    if ap:
+        called = format_mac(ap, 'AABBCCDDEEFF')
     return {
         'username': username,
         'password': password,
@@ -502,18 +664,71 @@ def describe(summary: dict, elapsed_ms: int) -> str:
     return ' · '.join(bits)
 
 
+def finish_accounting(target: dict, cue: dict, outcome: dict) -> dict:
+    """Send the accounting start after any Access-Accept, including EAP.
+
+    The session id is kept even when accounting is off, so a later CoA can
+    still name it. PEAP, EAP-TLS, and TEAP used to stop after eapol_test and
+    never opened UDP 1813.
+    """
+    summary = outcome.get('summary') or {}
+    if outcome.get('result') != 'accept':
+        return outcome
+    cue = with_nas_ip(target, cue)
+    who = outcome.get('identity') or {}
+    session = outcome.get('acctSessionId') or new_session_id()
+    outcome['acctSessionId'] = session
+    if not cue.get('accounting'):
+        return outcome
+    secret = target.get('radiusSecret') or ''
+    host = target.get('host') or ''
+    classes = summary.get('classes')
+    if not classes:
+        classes = summary.get('class') or b''
+    try:
+        acct = build_accounting(secret, cue, who, session, classes)
+        outcome.setdefault('sent', []).append(exchange_side(acct, 'Accounting-Start'))
+        acct_port = int(target.get('acctPort') or 1813)
+        timeout = max(1.0, float(target.get('timeoutMs') or 8000) / 1000.0)
+        acct_reply = _exchange(host, acct_port, acct, timeout)
+        outcome.setdefault('received', []).append(exchange_side(acct_reply, 'Accounting-Response'))
+        acct_summary = summarize_reply(acct_reply)
+        outcome['accounting'] = acct_summary['result']
+        if acct_summary['result'] != 'accounting':
+            outcome['detail'] += f" · accounting {acct_summary['result']}"
+            return outcome
+        outcome['detail'] += ' · accounting start'
+        # A Start alone leaves Access Tracker with a session that never
+        # refreshes. One Interim-Update is what marks it still active, which
+        # is when Change Status enables RADIUS Dynamic Authorization.
+        interim = build_accounting(secret, cue, who, session, classes, status=3, session_time=1)
+        outcome.setdefault('sent', []).append(exchange_side(interim, 'Interim-Update'))
+        interim_reply = _exchange(host, acct_port, interim, timeout)
+        outcome.setdefault('received', []).append(exchange_side(interim_reply, 'Accounting-Response'))
+        interim_summary = summarize_reply(interim_reply)
+        if interim_summary['result'] == 'accounting':
+            outcome['detail'] += ' · interim'
+        else:
+            outcome['detail'] += f" · interim {interim_summary['result']}"
+    except Exception as err:
+        outcome['detail'] += f' · accounting failed: {err}'
+    return outcome
+
+
 def authenticate(target: dict, cue: dict) -> dict:
     host = target['host']
     port = int(target.get('radiusPort') or 1812)
     secret = target.get('radiusSecret') or ''
     if not secret:
         raise RuntimeError('RADIUS shared secret is empty.')
+    cue = with_nas_ip(target, cue)
     who = identity_for(cue)
     if not who['username']:
         raise RuntimeError('Username is empty.')
+    session = new_session_id()
     timeout = max(1.0, float(target.get('timeoutMs') or 8000) / 1000.0)
     started = time.monotonic()
-    packet, _ = build_access_request(secret, cue, who)
+    packet, _ = build_access_request(secret, cue, who, session)
     reply = _exchange(host, port, packet, timeout)
     elapsed = int((time.monotonic() - started) * 1000)
     summary = summarize_reply(reply)
@@ -523,24 +738,11 @@ def authenticate(target: dict, cue: dict) -> dict:
         'username': who['username'],
         'detail': text,
         'attributes': summary.get('attributes') or [],
+        'sent': [exchange_side(packet, 'Access-Request')],
+        'received': [exchange_side(reply)],
         'elapsedMs': elapsed,
         'summary': summary,
         'identity': who,
+        'acctSessionId': session,
     }
-    if summary['result'] == 'accept':
-        session = f'cue-{int(time.time())}-{os.urandom(3).hex()}'
-        outcome['acctSessionId'] = session
-    if cue.get('accounting') and summary['result'] == 'accept':
-        try:
-            acct = build_accounting(secret, cue, who, session, summary.get('class') or b'')
-            acct_port = int(target.get('acctPort') or 1813)
-            acct_reply = _exchange(host, acct_port, acct, timeout)
-            acct_summary = summarize_reply(acct_reply)
-            outcome['accounting'] = acct_summary['result']
-            if acct_summary['result'] != 'accounting':
-                outcome['detail'] += f" · accounting {acct_summary['result']}"
-            else:
-                outcome['detail'] += ' · accounting start'
-        except Exception as err:
-            outcome['detail'] += f' · accounting failed: {err}'
-    return outcome
+    return finish_accounting(target, cue, outcome)

@@ -30,7 +30,7 @@ def _stamp() -> str:
     return datetime.now(timezone.utc).astimezone().strftime('%H:%M:%S')
 
 
-def _emit(protocol: str, label: str, result: str, username: str, detail: str, attributes=None) -> dict:
+def _emit(protocol: str, label: str, result: str, username: str, detail: str, attributes=None, sent=None, received=None) -> dict:
     global _next_id
     with _lock:
         event = {
@@ -45,6 +45,10 @@ def _emit(protocol: str, label: str, result: str, username: str, detail: str, at
         }
         if attributes:
             event['attributes'] = attributes
+        if sent:
+            event['sent'] = sent
+        if received:
+            event['received'] = received
         _next_id += 1
         _events.append(event)
         del _events[:-200]
@@ -64,6 +68,8 @@ def _coa_event(event: dict):
         event.get('username') or '',
         event.get('detail') or '',
         event.get('attributes') or None,
+        event.get('sent') or None,
+        event.get('received') or None,
     )
 
 
@@ -81,6 +87,14 @@ def arm(target: dict):
     coa.configure(target.get('radiusSecret') or '', port, bool(enabled), _coa_event)
 
 
+def _extra(cue: dict, name: str) -> str:
+    want = name.casefold()
+    for row in cue.get('extra') or []:
+        if isinstance(row, dict) and str(row.get('name') or '').strip().casefold() == want:
+            return str(row.get('value') or '').strip()
+    return ''
+
+
 def _remember_radius(cue: dict, outcome: dict):
     if outcome.get('result') != 'accept':
         return
@@ -96,6 +110,7 @@ def _remember_radius(cue: dict, outcome: dict):
         'nas_identifier': (cue.get('nasIdentifier') or '').strip(),
         'nas_port': cue.get('nasPort') if cue.get('nasPort') is not None else 0,
         'acct_session_id': outcome.get('acctSessionId') or '',
+        'framed_ip': _extra(cue, 'Framed-IP-Address'),
         'class': klass.hex() if isinstance(klass, (bytes, bytearray)) else '',
     })
 
@@ -106,6 +121,7 @@ def status() -> dict:
     listener = coa.status()
     snapshot['coaListening'] = listener['listening']
     snapshot['coaPort'] = listener['port']
+    snapshot['coaPorts'] = listener.get('ports') or []
     snapshot['coaSessions'] = listener['sessions']
     return snapshot
 
@@ -133,6 +149,8 @@ def _finish_radius(cue: dict, outcome: dict):
         outcome.get('username') or '',
         outcome.get('detail') or '',
         outcome.get('attributes') or None,
+        outcome.get('sent') or None,
+        outcome.get('received') or None,
     )
     _remember_radius(cue, outcome)
 
