@@ -120,6 +120,16 @@ class Handler(BaseHTTPRequestHandler):
             show.stop()
             self._json(200, {'ok': True, **show.status()})
             return
+        if parsed.path == '/api/coa':
+            target = data.get('target')
+            if target is None:
+                target = {}
+            if not isinstance(target, dict):
+                self._json(400, {'error': 'Expected a target object.'})
+                return
+            show.arm(target)
+            self._json(200, {'ok': True, **show.status()})
+            return
         if parsed.path in ('/api/lab-ca', '/api/issue-cert'):
             try:
                 if parsed.path == '/api/lab-ca':

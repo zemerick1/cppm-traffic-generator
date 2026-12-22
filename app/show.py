@@ -10,6 +10,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
+import coa
 import radius_client
 import tacacs_client
 import peap
@@ -29,7 +30,7 @@ def _stamp() -> str:
     return datetime.now(timezone.utc).astimezone().strftime('%H:%M:%S')
 
 
-def _emit(protocol: str, label: str, result: str, username: str, detail: str, attributes=None) -> dict:
+def _emit(protocol: str, label: str, result: str, username: str, detail: str, attributes=None, sent=None, received=None) -> dict:
     global _next_id
     with _lock:
         event = {
@@ -44,6 +45,10 @@ def _emit(protocol: str, label: str, result: str, username: str, detail: str, at
         }
         if attributes:
             event['attributes'] = attributes
+        if sent:
+            event['sent'] = sent
+        if received:
+            event['received'] = received
         _next_id += 1
         _events.append(event)
         del _events[:-200]
@@ -55,9 +60,70 @@ def events_after(after: int) -> list:
         return [event for event in _events if event['id'] > after]
 
 
+def _coa_event(event: dict):
+    _emit(
+        'CoA',
+        event.get('label') or 'CoA',
+        event.get('result') or 'error',
+        event.get('username') or '',
+        event.get('detail') or '',
+        event.get('attributes') or None,
+        event.get('sent') or None,
+        event.get('received') or None,
+    )
+
+
+def arm(target: dict):
+    """Point the CoA listener at the RADIUS secret currently on the sheet."""
+    if not isinstance(target, dict):
+        target = {}
+    enabled = target.get('coaListen', True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() not in ('', '0', 'false', 'no')
+    try:
+        port = int(target.get('coaPort') or 3799)
+    except (TypeError, ValueError):
+        port = 0
+    coa.configure(target.get('radiusSecret') or '', port, bool(enabled), _coa_event)
+
+
+def _extra(cue: dict, name: str) -> str:
+    want = name.casefold()
+    for row in cue.get('extra') or []:
+        if isinstance(row, dict) and str(row.get('name') or '').strip().casefold() == want:
+            return str(row.get('value') or '').strip()
+    return ''
+
+
+def _remember_radius(cue: dict, outcome: dict):
+    if outcome.get('result') != 'accept':
+        return
+    who = outcome.get('identity') or {}
+    summary = outcome.get('summary') or {}
+    klass = summary.get('class') or b''
+    coa.remember({
+        'label': cue.get('label') or 'RADIUS',
+        'username': who.get('username') or outcome.get('username') or '',
+        'calling': who.get('calling') or '',
+        'called': who.get('called') or '',
+        'nas_ip': (cue.get('nasIp') or '').strip(),
+        'nas_identifier': (cue.get('nasIdentifier') or '').strip(),
+        'nas_port': cue.get('nasPort') if cue.get('nasPort') is not None else 0,
+        'acct_session_id': outcome.get('acctSessionId') or '',
+        'framed_ip': _extra(cue, 'Framed-IP-Address'),
+        'class': klass.hex() if isinstance(klass, (bytes, bytearray)) else '',
+    })
+
+
 def status() -> dict:
     with _lock:
-        return {'playing': _playing, 'inflight': len(_inflight)}
+        snapshot = {'playing': _playing, 'inflight': len(_inflight)}
+    listener = coa.status()
+    snapshot['coaListening'] = listener['listening']
+    snapshot['coaPort'] = listener['port']
+    snapshot['coaPorts'] = listener.get('ports') or []
+    snapshot['coaSessions'] = listener['sessions']
+    return snapshot
 
 
 def _radius(target: dict, cue: dict) -> dict:
@@ -83,7 +149,10 @@ def _finish_radius(cue: dict, outcome: dict):
         outcome.get('username') or '',
         outcome.get('detail') or '',
         outcome.get('attributes') or None,
+        outcome.get('sent') or None,
+        outcome.get('received') or None,
     )
+    _remember_radius(cue, outcome)
 
 
 def _finish_tacacs(cue: dict, stages: list):
@@ -111,6 +180,7 @@ def execute(target: dict, cue: dict):
 
 
 def send_once(target: dict, cue: dict):
+    arm(target if isinstance(target, dict) else {})
     threading.Thread(target=execute, args=(target, cue), daemon=True).start()
 
 
@@ -149,6 +219,7 @@ def _run_and_release(target: dict, cue: dict):
 
 def play(target: dict, cues: list):
     global _playing, _thread, _target, _cues, _due
+    arm(target if isinstance(target, dict) else {})
     with _lock:
         _target = target if isinstance(target, dict) else {}
         _cues = [cue for cue in cues if isinstance(cue, dict)]

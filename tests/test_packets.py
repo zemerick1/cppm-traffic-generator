@@ -5,12 +5,14 @@ import hmac
 import socket
 import struct
 import sys
+import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 
 import certs
+import coa
 import peap
 import radius_client as radius
 import show
@@ -85,6 +87,61 @@ class RadiusTests(unittest.TestCase):
         blank[ma_at + 2:ma_at + 18] = b'\x00' * 16
         self.assertNotEqual(hashlib.md5(bytes(blank) + secret).digest(), packet[4:20])
 
+    def test_accept_keeps_a_session_id_when_accounting_is_off(self):
+        outcome = {
+            'result': 'accept',
+            'detail': 'ok',
+            'summary': {'result': 'accept', 'class': b''},
+            'identity': {'username': 'capesensor', 'calling': 'CA-40-DB-64-97-BA'},
+        }
+        radius.finish_accounting({'radiusSecret': 'lab-secret', 'host': '127.0.0.1'}, {'accounting': False}, outcome)
+        self.assertTrue(outcome['acctSessionId'].startswith('cue-'))
+        self.assertEqual(outcome['detail'], 'ok')
+
+    def test_accounting_carries_framed_ip_and_nas_port(self):
+        cue = {
+            'nasIdentifier': 'Instant-AP',
+            'nasPortType': 19,
+            'nasPort': 7,
+            'extra': [{'name': 'Framed-IP-Address', 'value': '192.168.50.23'}],
+        }
+        who = {'username': '8E-D8-F5-27-0E-79', 'calling': '8E-D8-F5-27-0E-79'}
+        packet = radius.build_accounting('lab-secret', cue, who, 'cue-1', b'')
+        attrs = dict(radius.parse_attributes(packet))
+        self.assertEqual(attrs[8], socket.inet_aton('192.168.50.23'))
+        self.assertEqual(attrs[5], struct.pack('!I', 7))
+        self.assertEqual(attrs[radius.ATTR_SERVICE_TYPE], struct.pack('!I', 1))
+        self.assertEqual(attrs[radius.ATTR_ACCT_AUTHENTIC], struct.pack('!I', 1))
+        self.assertEqual(attrs[radius.ATTR_ACCT_DELAY], struct.pack('!I', 0))
+        self.assertAlmostEqual(struct.unpack('!I', attrs[radius.ATTR_EVENT_TIMESTAMP])[0], int(time.time()), delta=5)
+        self.assertIn(radius.ATTR_EVENT_TIMESTAMP, dict(radius.parse_attributes(
+            radius.build_access_request('lab-secret', cue, radius.identity_for({
+                'method': 'mac', 'randomMac': False, 'clientMac': '8e:d8:f5:27:0e:79',
+                'macFormat': 'AA-BB-CC-DD-EE-FF', **cue,
+            }))[0]
+        )))
+
+    def test_accounting_carries_the_aruba_vendor_attributes(self):
+        cue = {
+            'ssid': 'Home-Net',
+            'nasIdentifier': 'Instant-AP',
+            'nasPortType': 19,
+        }
+        who = {
+            'username': 'capesensor',
+            'calling': '28-DE-65-BA-43-E4',
+            'apMac': 'aabbccddeeff',
+        }
+        packet = radius.build_accounting('lab-secret', cue, who, 'cue-1', b'')
+        vendors = [value for attr_type, value in radius.parse_attributes(packet) if attr_type == 26]
+        essid = struct.pack('!IBB', radius.ARUBA, radius.ARUBA_ESSID, 2 + len(b'Home-Net')) + b'Home-Net'
+        port = struct.pack('!IBB', radius.ARUBA, radius.ARUBA_PORT_ID, 2 + len(b'AA:BB:CC:DD:EE:FF')) + b'AA:BB:CC:DD:EE:FF'
+        self.assertIn(essid, vendors)
+        self.assertIn(port, vendors)
+        bare = radius.build_accounting('lab-secret', {'nasPortType': 19}, {'username': 'capesensor', 'apMac': ''}, 'cue-1', b'')
+        bare_vendors = [value for attr_type, value in radius.parse_attributes(bare) if attr_type == 26]
+        self.assertEqual(bare_vendors, [])
+
     def test_extra_attributes_are_encoded(self):
         cue = {
             'method': 'pap',
@@ -100,6 +157,11 @@ class RadiusTests(unittest.TestCase):
         packet, _ = radius.build_access_request('lab-secret', cue, radius.identity_for(cue))
         attrs = radius.parse_attributes(packet)
         self.assertIn((radius.ATTR_FILTER_ID, b'lab'), attrs)
+        view = radius.attribute_view(packet)
+        self.assertIn({'name': 'User-Password', 'value': 'hidden'}, view)
+        self.assertIn({'name': 'User-Name', 'value': 'demo'}, view)
+        self.assertIn({'name': 'Filter-Id', 'value': 'lab'}, view)
+        self.assertIn({'name': 'Message-Authenticator', 'value': 'present'}, view)
         role = b'guest'
         vsa = struct.pack('!IBB', radius.ARUBA, radius.ARUBA_USER_ROLE, 2 + len(role)) + role
         self.assertIn((radius.ATTR_VENDOR, vsa), attrs)
@@ -136,6 +198,13 @@ class RadiusTests(unittest.TestCase):
         self.assertFalse(any(item['name'] in ('NAS-IP-Address', 'Calling-Station-Id', 'EAP-Message') for item in summary['attributes']))
         detail = radius.describe(summary, 73)
         self.assertIn('Aruba-User-Role authenticated', detail)
+        sent, received = peap.exchange_view(output)
+        self.assertEqual(sent[0]['label'], 'Access-Request')
+        self.assertIn({'name': 'NAS-IP-Address', 'value': '127.0.0.1'}, sent[0]['attributes'])
+        self.assertIn({'name': 'Calling-Station-Id', 'value': 'EE-1F-A2-94-CD-E3'}, sent[0]['attributes'])
+        self.assertEqual(received[0]['label'], 'Access-Accept')
+        self.assertIn({'name': 'Aruba-User-Role', 'value': 'authenticated'}, received[0]['attributes'])
+        self.assertFalse(any(item['name'] == 'NAS-IP-Address' for item in received[0]['attributes']))
         self.assertNotIn('User-Name', detail)
         self.assertIn('73 ms', detail)
 
@@ -151,6 +220,52 @@ class RadiusTests(unittest.TestCase):
 
 
 class EapConfigTests(unittest.TestCase):
+    def test_called_station_is_the_ap_mac_without_the_ssid(self):
+        who = radius.identity_for({
+            'method': 'pap',
+            'username': 'capesensor',
+            'apMac': '5E:6A:16:7B:A5:91',
+            'ssid': 'Home-Net',
+            'clientMac': '64-49-7D-6E-27-1F',
+            'macFormat': 'AA-BB-CC-DD-EE-FF',
+        })
+        self.assertEqual(who['called'], '5E6A167BA591')
+
+    def test_mac_access_carries_this_host_when_nas_ip_is_empty(self):
+        target = {'host': '192.168.1.10', 'radiusPort': 1812}
+        original = {
+            'method': 'mac',
+            'randomMac': False,
+            'clientMac': 'ce:ac:ec:13:82:ee',
+            'macFormat': 'AA-BB-CC-DD-EE-FF',
+            'nasIp': '',
+        }
+        cue = radius.with_nas_ip(target, original)
+        self.assertEqual(original['nasIp'], '')
+        self.assertEqual(cue['nasIp'], '192.168.1.54')
+        packet, _ = radius.build_access_request('lab-secret', cue, radius.identity_for(cue))
+        attrs = dict(radius.parse_attributes(packet))
+        self.assertEqual(attrs[radius.ATTR_NAS_IP], socket.inet_aton('192.168.1.54'))
+
+    def test_eapol_sends_this_host_when_nas_ip_is_empty(self):
+        target = {'host': '192.168.1.10', 'radiusPort': 1812, 'radiusSecret': 'lab-secret', 'timeoutMs': 8000}
+        cue = {'method': 'peap', 'nasIp': '', 'nasPortType': 19, 'serviceType': 1, 'framedMtu': 1200}
+        found = peap.wire_nas_ip(target, cue)
+        self.assertEqual(found, '192.168.1.54')
+        args = peap._arguments(target, cue, {'calling': '28-DE-65-BA-43-E4', 'called': '', 'apMac': ''}, '/tmp/eap.conf')
+        nas = [args[index + 1] for index, item in enumerate(args) if item == '-N' and args[index + 1].startswith('4:x:')]
+        self.assertEqual(nas, ['4:x:' + socket.inet_aton('192.168.1.54').hex()])
+        extras = [args[index + 1] for index, item in enumerate(args) if item == '-N']
+        self.assertIn('5:d:0', extras)
+        stamps = [item for item in extras if item.startswith('55:d:')]
+        self.assertEqual(len(stamps), 1)
+        self.assertAlmostEqual(int(stamps[0].split(':')[-1]), int(time.time()), delta=5)
+
+    def test_eapol_keeps_a_nas_ip_the_operator_typed(self):
+        target = {'host': '192.168.1.10', 'radiusPort': 1812, 'radiusSecret': 'lab-secret'}
+        cue = {'nasIp': '192.168.50.22', 'nasPortType': 19, 'serviceType': 1, 'framedMtu': 1200}
+        self.assertEqual(peap.wire_nas_ip(target, cue), '192.168.50.22')
+
     def test_each_method_builds_the_network_block(self):
         who = {'username': 'zemerick', 'password': 'secret'}
         peap_conf = peap._config(who, {'method': 'peap', 'ssid': 'Demo-Net'}, {})
@@ -293,6 +408,254 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(fresh[0]['result'], 'error')
         self.assertIn('ClearPass', fresh[0]['detail'])
         self.assertGreater(fresh[0]['epoch'], 0)
+
+
+class CoaTests(unittest.TestCase):
+    def tearDown(self):
+        coa.configure('', 0, False, None)
+        coa.clear()
+
+    def _assert_signed(self, reply, request_auth, secret):
+        packet = bytearray(reply)
+        saved = bytes(packet[4:20])
+        offset = 20
+        ma_at = None
+        while offset + 2 <= len(packet):
+            if packet[offset] == 80:
+                ma_at = offset
+                break
+            offset += packet[offset + 1]
+        saved_ma = bytes(packet[ma_at + 2:ma_at + 18])
+        packet[4:20] = request_auth
+        packet[ma_at + 2:ma_at + 18] = b'\x00' * 16
+        digest = hmac.new(secret, packet, hashlib.md5).digest()
+        packet[ma_at + 2:ma_at + 18] = saved_ma
+        expect = hashlib.md5(bytes(packet) + secret).digest()
+        self.assertEqual(digest, saved_ma)
+        self.assertEqual(expect, saved)
+
+    def test_ack_matches_a_calling_station_in_another_mac_format(self):
+        coa.remember({
+            'label': 'Employee 802.1X',
+            'username': 'zemerick',
+            'calling': 'AA-BB-CC-DD-EE-FF',
+            'nas_ip': '192.168.50.22',
+            'nas_port': '0',
+        })
+        role = b'guest'
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [
+            coa._attr(1, b'zemerick'),
+            coa._attr(31, b'aa:bb:cc:dd:ee:ff'),
+            coa._attr(26, struct.pack('!IBB', 14823, 1, 2 + len(role)) + role),
+            coa._attr(33, b'proxy-1'),
+        ])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.COA_ACK)
+        self.assertEqual(reply[1], packet[1])
+        self.assertEqual(event['result'], 'accept')
+        self.assertEqual(event['username'], 'zemerick')
+        self.assertIn('Employee 802.1X', event['detail'])
+        self.assertIn('guest', event['detail'])
+        self._assert_signed(reply, packet[4:20], b'lab-secret')
+        attrs = dict(radius.parse_attributes(reply))
+        self.assertEqual(attrs[33], b'proxy-1')
+        self.assertNotIn(101, attrs)
+
+    def test_bad_secret_gets_no_reply(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-FF'})
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [
+            coa._attr(1, b'zemerick'),
+            coa._attr(31, b'AA-BB-CC-DD-EE-FF'),
+        ])
+        reply, event = coa.decide(packet, 'other-secret')
+        self.assertIsNone(reply)
+        self.assertEqual(event['result'], 'error')
+        self.assertIn('authenticator', event['detail'])
+
+    def test_unknown_session_naks(self):
+        packet = coa.build_request(coa.DISCONNECT_REQUEST, 'lab-secret', [coa._attr(1, b'nobody')])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.DISCONNECT_NAK)
+        self.assertIn('no matching', event['detail'])
+        cause = dict(radius.parse_attributes(reply))[101]
+        self.assertEqual(struct.unpack('!I', cause)[0], 503)
+
+    def test_disconnect_forgets_the_session(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AABBCCDDEEFF'})
+        packet = coa.build_request(coa.DISCONNECT_REQUEST, 'lab-secret', [
+            coa._attr(31, b'aa-bb-cc-dd-ee-ff'),
+        ])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.DISCONNECT_ACK)
+        self.assertEqual(event['received'][0]['label'], 'Disconnect-Request')
+        self.assertIn({'name': 'Calling-Station-Id', 'value': 'aa-bb-cc-dd-ee-ff'}, event['received'][0]['attributes'])
+        self.assertEqual(event['sent'][0]['label'], 'Disconnect-ACK')
+        again, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(again[0], coa.DISCONNECT_NAK)
+        self.assertIn('no matching', event['detail'])
+
+    def test_two_sessions_need_a_calling_station(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-01'})
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-02'})
+        broad = coa.build_request(coa.COA_REQUEST, 'lab-secret', [coa._attr(1, b'zemerick')])
+        reply, event = coa.decide(broad, 'lab-secret')
+        self.assertEqual(reply[0], coa.COA_NAK)
+        self.assertIn('2 sessions', event['detail'])
+        cause = dict(radius.parse_attributes(reply))[101]
+        self.assertEqual(struct.unpack('!I', cause)[0], 508)
+        narrow = coa.build_request(coa.COA_REQUEST, 'lab-secret', [
+            coa._attr(1, b'zemerick'),
+            coa._attr(31, b'AA:BB:CC:DD:EE:02'),
+        ])
+        reply2, event2 = coa.decide(narrow, 'lab-secret')
+        self.assertEqual(reply2[0], coa.COA_ACK)
+        self.assertEqual(event2['result'], 'accept')
+
+    def test_a_request_without_an_identity_is_a_nak(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-FF', 'nas_ip': '10.0.0.1'})
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [coa._attr(4, socket.inet_aton('10.0.0.1'))])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.COA_NAK)
+        cause = dict(radius.parse_attributes(reply))[101]
+        self.assertEqual(struct.unpack('!I', cause)[0], 402)
+        self.assertIn('calling station', event['detail'])
+
+    def test_framed_ip_alone_matches_the_session(self):
+        coa.remember({
+            'username': '8E-D8-F5-27-0E-79',
+            'calling': '8E-D8-F5-27-0E-79',
+            'framed_ip': '192.168.50.23',
+            'label': 'Wireless MAC-auth',
+        })
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [
+            coa._attr(8, socket.inet_aton('192.168.50.23')),
+        ])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.COA_ACK)
+        self.assertEqual(event['username'], '8E-D8-F5-27-0E-79')
+
+    def test_wireless_template_omits_message_authenticator(self):
+        """ArubaOS Wireless - Terminate Session is Calling-Station-Id and nothing else."""
+        coa.remember({
+            'label': 'Wireless MAC-auth',
+            'username': 'AA-E6-B3-51-43-20',
+            'calling': 'AA-E6-B3-51-43-20',
+            'nas_ip': '192.168.50.22',
+            'nas_port': '0',
+            'framed_ip': '192.168.50.23',
+            'acct_session_id': 'cue-1797947859-7ec761',
+        })
+        packet = coa.build_request(coa.DISCONNECT_REQUEST, 'lab-secret', [
+            coa._attr(31, b'aae6b3514320'),
+        ], message_authenticator=False)
+        self.assertNotIn(80, dict(radius.parse_attributes(packet)))
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.DISCONNECT_ACK)
+        self.assertEqual(event['result'], 'accept')
+        self.assertIn('Wireless MAC-auth', event['detail'])
+        wrong, dropped = coa.decide(packet, 'other-secret')
+        self.assertIsNone(wrong)
+        self.assertIn('authenticator', dropped['detail'])
+
+    def test_switch_template_nas_values_do_not_veto(self):
+        coa.remember({
+            'label': 'Wireless MAC-auth',
+            'username': 'AA-E6-B3-51-43-20',
+            'calling': 'AA-E6-B3-51-43-20',
+            'nas_ip': '192.168.50.22',
+            'nas_port': '0',
+        })
+        packet = coa.build_request(coa.DISCONNECT_REQUEST, 'lab-secret', [
+            coa._attr(1, b'AA-E6-B3-51-43-20'),
+            coa._attr(31, b'aae6b3514320'),
+            coa._attr(5, struct.pack('!I', 0)),
+            coa._attr(4, socket.inet_aton('192.168.1.54')),
+            coa._attr(55, struct.pack('!I', int(time.time()))),
+        ], message_authenticator=False)
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.DISCONNECT_ACK)
+        self.assertEqual(event['username'], 'AA-E6-B3-51-43-20')
+
+    def test_guest_session_id_does_not_hide_the_calling_station(self):
+        coa.remember({
+            'username': 'AA-E6-B3-51-43-20',
+            'calling': 'AA-E6-B3-51-43-20',
+            'acct_session_id': 'cue-1797947859-7ec761',
+        })
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [
+            coa._attr(44, b'R0000027d-01-6b2a81d3'),
+            coa._attr(31, b'aae6b3514320'),
+            coa._attr(11, b'guest'),
+        ], message_authenticator=False)
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.COA_ACK)
+        self.assertIn('guest', event['detail'])
+
+    def test_class_session_id_matches_on_its_own(self):
+        klass = b'\x01\x02' + b'R0000027d-01-6b2a81d3'
+        coa.remember({
+            'username': 'AA-E6-B3-51-43-20',
+            'calling': 'AA-E6-B3-51-43-20',
+            'acct_session_id': 'cue-1797947859-7ec761',
+            'class': klass.hex(),
+        })
+        packet = coa.build_request(coa.DISCONNECT_REQUEST, 'lab-secret', [
+            coa._attr(44, b'R0000027d-01-6b2a81d3'),
+        ])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.DISCONNECT_ACK)
+        self.assertEqual(event['username'], 'AA-E6-B3-51-43-20')
+        missed = coa.build_request(coa.DISCONNECT_REQUEST, 'lab-secret', [
+            coa._attr(44, b'R00000000-00-00000000'),
+        ])
+        reply2, event2 = coa.decide(missed, 'lab-secret')
+        self.assertEqual(reply2[0], coa.DISCONNECT_NAK)
+        self.assertIn('R00000000-00-00000000', event2['detail'])
+
+    def test_realm_on_the_username_still_matches(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-FF', 'label': 'Wireless'})
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [coa._attr(1, b'CORP\\zemerick')])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.COA_ACK)
+        self.assertEqual(event['username'], 'zemerick')
+
+    def test_listener_answers_udp(self):
+        events = []
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-FF', 'label': 'Wireless'})
+        coa.configure('lab-secret', 0, True, events.append)
+        port = coa.status()['port']
+        self.assertGreater(port, 0)
+        # An ephemeral test bind must not also take 1700 and 5999.
+        self.assertEqual(coa.status()['ports'], [port])
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [coa._attr(31, b'AA-BB-CC-DD-EE-FF')])
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(2)
+            sock.sendto(packet, ('127.0.0.1', port))
+            reply, _addr = sock.recvfrom(4096)
+        finally:
+            sock.close()
+        self.assertEqual(reply[0], coa.COA_ACK)
+        for _ in range(20):
+            if events:
+                break
+            time.sleep(0.05)
+        self.assertEqual(events[0]['result'], 'accept')
+        self.assertEqual(events[0]['username'], 'zemerick')
+        self.assertTrue(events[0]['detail'].startswith(f'UDP {port} ·'))
+
+    def test_configured_port_also_watches_fallback_ports(self):
+        coa.configure('lab-secret', 0, False, None)
+        coa.configure('lab-secret', 37990, True, None)
+        try:
+            ports = coa.status()['ports']
+            self.assertEqual(ports[0], 37990)
+            self.assertIn(1700, ports)
+            self.assertIn(5999, ports)
+            self.assertTrue(coa.status()['listening'])
+        finally:
+            coa.configure('', 0, False, None)
+            self.assertFalse(coa.status()['listening'])
 
 
 if __name__ == '__main__':

@@ -14,6 +14,8 @@ const state = {
     acctPort: 1813,
     tacacsKey: '',
     tacacsPort: 49,
+    coaPort: 3799,
+    coaListen: true,
     caPem: '',
     labCaCert: '',
     labCaKey: '',
@@ -239,7 +241,7 @@ function load() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE) || 'null');
     if (!saved) return;
-    ['host', 'timeoutSec', 'radiusSecret', 'radiusPort', 'acctPort', 'tacacsKey', 'tacacsPort', 'caPem', 'labCaCert', 'labCaKey'].forEach((key) => {
+    ['host', 'timeoutSec', 'radiusSecret', 'radiusPort', 'acctPort', 'tacacsKey', 'tacacsPort', 'coaPort', 'coaListen', 'caPem', 'labCaCert', 'labCaKey'].forEach((key) => {
       if (saved.target && saved.target[key] !== undefined) state.target[key] = saved.target[key];
     });
     if (Array.isArray(saved.cues) && saved.cues.length) state.cues = saved.cues.map(revive);
@@ -259,6 +261,8 @@ function persist() {
       acctPort: state.target.acctPort,
       tacacsKey: state.target.tacacsKey,
       tacacsPort: state.target.tacacsPort,
+      coaPort: state.target.coaPort,
+      coaListen: state.target.coaListen !== false,
       caPem: state.target.caPem,
       labCaCert: state.target.labCaCert,
       labCaKey: state.target.labCaKey,
@@ -288,6 +292,8 @@ function targetPayload() {
     radiusPort: Number(state.target.radiusPort) || 1812,
     acctPort: Number(state.target.acctPort) || 1813,
     tacacsPort: Number(state.target.tacacsPort) || 49,
+    coaPort: Number(state.target.coaPort) || 3799,
+    coaListen: state.target.coaListen !== false,
     timeoutMs: Math.round((Number(state.target.timeoutSec) || 8) * 1000),
     radiusSecret: state.target.radiusSecret || '',
     tacacsKey: state.target.tacacsKey || '',
@@ -703,7 +709,7 @@ function radiusBody(cue) {
       el('label', { class: 'check' }, [accounting, 'Accounting start after an accept']),
     ]),
     el('p', { class: 'note' }, [
-      'Called-Station-Id is the AP MAC with no separators. The SSID is Aruba-Essid-Name, not stuck on the end of Called-Station-Id. NAS-IP is an attribute. ClearPass still sees this container.',
+      'Called-Station-Id is the AP MAC with no separators. The SSID is Aruba-Essid-Name, not stuck on the end of Called-Station-Id. Leave NAS-IP-Address empty. Empty is sent as this host. On 802.1X, eapol_test would otherwise tell ClearPass the NAD is 127.0.0.1.',
     ]),
   ]);
 
@@ -1032,25 +1038,48 @@ function verdict(result) {
   return result || '';
 }
 
-function renderHit(event) {
-  const rest = [event.username, event.detail].filter(Boolean).join(' · ');
-  const attrs = Array.isArray(event.attributes) ? event.attributes : [];
-  const row = el('div', { class: 'hit hit-' + (event.result || '') }, [
-    el('span', { class: 'when' }, [clock(event)]),
-    el('span', { class: 'verdict' }, [verdict(event.result)]),
-    el('span', { class: 'what' }, [event.cue || '']),
-    el('span', { class: 'rest' }, [rest]),
-  ]);
-  if (!attrs.length) return row;
-  row.classList.add('expandable');
-  row.tabIndex = 0;
-  const panel = el('dl', { class: 'reply' });
-  attrs.forEach((attr) => {
-    panel.append(el('div', {}, [
+function attributeList(attributes) {
+  const list = el('dl', { class: 'attrs' });
+  (attributes || []).forEach((attr) => {
+    list.append(el('div', {}, [
       el('dt', {}, [attr.name || '']),
       el('dd', {}, [attr.value == null ? '' : String(attr.value)]),
     ]));
   });
+  return list;
+}
+
+function packetFold(title, packets) {
+  const fold = el('details', { class: 'fold', open: '' });
+  fold.append(el('summary', {}, [title]));
+  packets.forEach((packet) => {
+    if (packet.label) fold.append(el('p', { class: 'fold-label' }, [packet.label]));
+    fold.append(attributeList(packet.attributes));
+  });
+  const keep = (ev) => ev.stopPropagation();
+  fold.addEventListener('click', keep);
+  fold.addEventListener('keydown', keep);
+  return fold;
+}
+
+function renderHit(event) {
+  const sent = Array.isArray(event.sent) ? event.sent : [];
+  const received = Array.isArray(event.received) ? event.received : [];
+  const legacy = !sent.length && !received.length && Array.isArray(event.attributes) ? event.attributes : [];
+  const detail = [event.username, event.detail].filter(Boolean).join(' · ');
+  const row = el('div', { class: 'hit hit-' + (event.result || '') }, [
+    el('span', { class: 'when' }, [clock(event)]),
+    el('span', { class: 'verdict' }, [verdict(event.result)]),
+    el('span', { class: 'what' }, [event.cue || '']),
+  ]);
+  if (!sent.length && !received.length && !legacy.length && !detail) return row;
+  row.classList.add('expandable');
+  row.tabIndex = 0;
+  const panel = el('div', { class: 'reply' });
+  if (detail) panel.append(el('p', { class: 'hit-detail' }, [detail]));
+  if (sent.length) panel.append(packetFold('Sent', sent));
+  if (received.length) panel.append(packetFold('Received', received));
+  else if (legacy.length) panel.append(packetFold('Received', [{ label: '', attributes: legacy }]));
   row.append(panel);
   const toggle = () => row.classList.toggle('open');
   row.addEventListener('click', toggle);
@@ -1119,8 +1148,23 @@ async function poll() {
   }
 }
 
+let coaTimer = null;
+
+function scheduleCoa() {
+  clearTimeout(coaTimer);
+  coaTimer = setTimeout(armCoa, 300);
+}
+
+async function armCoa() {
+  try {
+    await post('/api/coa', { target: targetPayload() });
+  } catch (err) {
+    if (!state.offline) setError(err.message);
+  }
+}
+
 function bindTarget() {
-  const fields = ['host', 'timeoutSec', 'radiusSecret', 'radiusPort', 'acctPort', 'tacacsKey', 'tacacsPort', 'caPem'];
+  const fields = ['host', 'timeoutSec', 'radiusSecret', 'radiusPort', 'acctPort', 'tacacsKey', 'tacacsPort', 'coaPort', 'caPem'];
   fields.forEach((key) => {
     const node = document.getElementById(key);
     node.value = state.target[key] == null ? '' : state.target[key];
@@ -1128,7 +1172,15 @@ function bindTarget() {
       state.target[key] = node.value;
       setError('');
       persist();
+      if (key === 'radiusSecret' || key === 'coaPort') scheduleCoa();
     });
+  });
+  const listen = document.getElementById('coaListen');
+  listen.checked = state.target.coaListen !== false;
+  listen.addEventListener('change', () => {
+    state.target.coaListen = listen.checked;
+    persist();
+    scheduleCoa();
   });
 }
 
@@ -1218,6 +1270,7 @@ function bindLabCa() {
 
 load();
 bindTarget();
+scheduleCoa();
 bindLabCa();
 loadAttributeNames();
 bindAdd();

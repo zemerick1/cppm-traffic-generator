@@ -15,7 +15,8 @@ import time
 
 from radius_client import (
     ARUBA, ARUBA_ESSID, ARUBA_PORT_ID, _attr, attribute_dictionary, describe,
-    eapol_arguments, format_mac, identity_for, summarize_reply,
+    eapol_arguments, exchange_side, finish_accounting, format_mac, identity_for,
+    summarize_reply, wire_nas_ip,
 )
 
 BINARY = os.environ.get('EAPOL_TEST') or shutil.which('eapol_test') or '/usr/local/bin/eapol_test'
@@ -72,13 +73,19 @@ def _arguments(target: dict, cue: dict, who: dict, conf_path: str) -> list[str]:
         '-N', f"61:d:{int(cue.get('nasPortType') or 19)}",
         '-N', f"6:d:{int(cue.get('serviceType') or 1)}",
         '-N', f"12:d:{int(cue.get('framedMtu') or 1200)}",
+        # AOS-CX bounce fills these from the access request. Accounting already
+        # sends them. Without them on the request, Change Status cannot build
+        # the CoA and reports that the action could not be completed.
+        '-N', f"5:d:{int(cue.get('nasPort') or 0)}",
+        '-N', f"55:d:{int(time.time())}",
     ]
     if cue.get('nasIdentifier'):
         cmd += ['-N', f"32:s:{cue['nasIdentifier']}"]
     if who.get('called'):
         cmd += ['-N', f"30:s:{who['called']}"]
-    if cue.get('nasIp'):
-        cmd += ['-N', '4:x:' + socket.inet_aton(cue['nasIp']).hex()]
+    nas_ip = wire_nas_ip(target, cue)
+    if nas_ip:
+        cmd += ['-N', '4:x:' + socket.inet_aton(nas_ip).hex()]
     if cue.get('ssid'):
         cmd += ['-N', '26:x:' + _vsa_hex(ARUBA_ESSID, cue['ssid'])]
     if who.get('apMac'):
@@ -231,6 +238,37 @@ def _attrs_from_block(lines: list[str]) -> list:
     return attrs
 
 
+def _packet_from_lines(code: int, lines: list[str]) -> bytes:
+    attrs = _attrs_from_block(lines)
+    if not attrs:
+        return b''
+    body = b''.join(attrs)
+    return struct.pack('!BBH', code, 0, 20 + len(body)) + (b'\x00' * 16) + body
+
+
+def exchange_view(output: str) -> tuple[list, list]:
+    """The access request we sent, and the accept ClearPass sent back.
+
+    eapol_test prints every round of the tunnel. The first request carries
+    the NAS attributes. Later requests are EAP fragments. The result is the
+    last Access-Accept.
+    """
+    blocks = _message_blocks(output)
+    sent = []
+    received = []
+    requests = [lines for code, lines in blocks if code == 1]
+    accepts = [lines for code, lines in blocks if code == 2]
+    if requests:
+        packet = _packet_from_lines(1, requests[0])
+        if packet:
+            sent.append(exchange_side(packet, 'Access-Request'))
+    if accepts:
+        packet = _packet_from_lines(2, accepts[-1])
+        if packet:
+            received.append(exchange_side(packet, 'Access-Accept'))
+    return sent, received
+
+
 def summarize_eapol(output: str) -> dict:
     """Decode the Access-Accept only.
 
@@ -310,15 +348,18 @@ def authenticate(target: dict, cue: dict) -> dict:
     if success:
         summary = summarize_eapol(output)
         detail = describe(summary, elapsed) if summary.get('attributes') else f'{label} · {elapsed} ms'
-        return {
+        sent, received = exchange_view(output)
+        return finish_accounting(target, cue, {
             'result': 'accept',
             'username': who['username'],
             'detail': detail,
             'attributes': summary.get('attributes') or [],
+            'sent': sent,
+            'received': received,
             'elapsedMs': elapsed,
             'summary': summary,
             'identity': who,
-        }
+        })
     tail = [line.strip() for line in output.splitlines() if line.strip()]
     reason = tail[-1] if tail else f'eapol_test exited {proc.returncode}'
     return {
