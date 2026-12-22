@@ -1,0 +1,13 @@
+services:
+  cue:
+    build: .
+    image: cue:demo
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    # ClearPass records the source address of these packets as the network
+    # device. On a Linux lab VM, host networking keeps that address stable.
+    # Uncomment the next line and delete the ports block above.
+    # network_mode: host
+    # Docker Desktop on Windows does not present the Windows LAN address.
+    # Add whatever address Access Tracker actually shows.

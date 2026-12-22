@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClearPass Traffic Generator</title>
+  <link rel="stylesheet" href="/cue.css">
+</head>
+<body>
+  <header class="mast">
+    <h1>ClearPass Traffic Generator</h1>
+    <div class="mast-actions">
+      <p id="live" class="live" hidden>Running</p>
+      <button id="play" class="primary" type="button">Play</button>
+      <button id="stop" type="button">Stop</button>
+    </div>
+  </header>
+  <p id="form-error" class="form-error" role="alert"></p>
+  <div class="layout">
+    <main>
+      <section class="sheet" aria-labelledby="target-heading">
+        <h2 id="target-heading">ClearPass</h2>
+        <div class="grid">
+          <label class="field span-2">Address
+            <input id="host" name="host" autocomplete="off" spellcheck="false" placeholder="192.168.1.10" inputmode="decimal">
+          </label>
+          <label class="field">Timeout, seconds
+            <input id="timeoutSec" name="timeoutSec" inputmode="numeric" value="8">
+          </label>
+          <label class="field span-2">RADIUS secret
+            <input id="radiusSecret" name="radiusSecret" type="password" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">Auth port
+            <input id="radiusPort" name="radiusPort" inputmode="numeric" value="1812">
+          </label>
+          <label class="field">Accounting port
+            <input id="acctPort" name="acctPort" inputmode="numeric" value="1813">
+          </label>
+          <label class="field">TACACS+ key
+            <input id="tacacsKey" name="tacacsKey" type="password" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">TACACS+ port
+            <input id="tacacsPort" name="tacacsPort" inputmode="numeric" value="49">
+          </label>
+        </div>
+        <details class="more">
+          <summary>Server certificate</summary>
+          <label class="field">CA certificate, PEM
+            <textarea id="caPem" name="caPem" spellcheck="false" rows="4" placeholder="Paste the CA that signed the ClearPass RADIUS certificate. Leave this empty to skip the check. This is not the lab CA below."></textarea>
+          </label>
+        </details>
+        <details class="more">
+          <summary>Lab CA</summary>
+          <p id="lab-ca-status" class="note"></p>
+          <div class="cert-actions">
+            <button id="lab-ca-generate" type="button">Generate lab CA</button>
+            <button id="lab-ca-download" type="button">Download CA</button>
+            <button id="lab-ca-clear" class="quiet" type="button">Remove lab CA</button>
+          </div>
+          <p class="note">The CA is saved in this browser. Download it and add it to the ClearPass Trust List with Usage set to EAP. Issue a user or machine certificate from a request once the CA exists. Remove lab CA deletes it from this browser. ClearPass keeps trusting it until you delete it there.</p>
+        </details>
+        <p class="note">ClearPass identifies the device by the address it sees these packets come from, plus the secret above. NAS-IP-Address is only an attribute inside the request. The secret, the TACACS+ key, passwords, the lab CA, and client certificates are saved in this browser.</p>
+      </section>
+      <section aria-labelledby="show-heading">
+        <div class="section-head">
+          <h2 id="show-heading">Requests</h2>
+        </div>
+        <div id="add-menu" class="add"></div>
+        <div id="cues"></div>
+      </section>
+    </main>
+    <aside class="sheet tape-sheet" aria-labelledby="tape-heading">
+      <div class="section-head">
+        <h2 id="tape-heading">The tape</h2>
+        <p id="tally" class="tally"></p>
+      </div>
+      <div id="tape" class="tape">
+        <p id="tape-empty" class="empty">Nothing sent yet. Play runs every ticked beat. Send drops one request in without stopping the show.</p>
+      </div>
+    </aside>
+  </div>
+  <footer class="colophon">
+    PAP, CHAP, MAC-auth, PEAP-MSCHAPv2, EAP-TLS, and TEAP. TACACS+ ASCII or PAP, then shell authorization and accounting. One device, one secret per protocol.
+  </footer>
+  <script src="/cue.js"></script>
+</body>
+</html>

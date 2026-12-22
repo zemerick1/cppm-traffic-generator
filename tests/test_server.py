@@ -1,0 +1,125 @@
+"""The demo sheet's HTTP surface, with no ClearPass on the other end."""
+
+import http.client
+import json
+import sys
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
+
+import show
+from server import Handler
+
+
+class ServerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def _request(self, method, path, payload=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        body = json.dumps(payload).encode('utf-8') if payload is not None else None
+        headers = {'Content-Type': 'application/json'} if body else {}
+        conn.request(method, path, body, headers)
+        res = conn.getresponse()
+        data = res.read()
+        conn.close()
+        return res.status, res.getheader('Content-Type'), data
+
+    def test_page_and_assets(self):
+        status, content_type, body = self._request('GET', '/')
+        self.assertEqual(status, 200)
+        self.assertIn('text/html', content_type)
+        text = body.decode('utf-8')
+        self.assertIn('ClearPass Traffic Generator', text)
+        self.assertNotIn('demo sheet', text)
+        self.assertNotIn('>Cue<', text)
+        self.assertIn('/cue.css', text)
+        self.assertIn('/cue.js', text)
+        status, content_type, script = self._request('GET', '/cue.js')
+        self.assertEqual(status, 200)
+        self.assertIn('javascript', content_type)
+        script_text = script.decode('utf-8')
+        self.assertIn('PEAP-MSCHAPv2', script_text)
+        self.assertIn('EAP-TLS', script_text)
+        self.assertIn('Remove lab CA', text)
+
+    def test_missing_host_shows_on_the_tape(self):
+        before = max([0] + [event['id'] for event in show.events_after(0)])
+        status, _, _ = self._request('POST', '/api/once', {
+            'target': {'host': ''},
+            'cue': {'protocol': 'radius', 'label': 'Wireless', 'method': 'mac'},
+        })
+        self.assertEqual(status, 202)
+        fresh = []
+        for _ in range(50):
+            fresh = show.events_after(before)
+            if fresh:
+                break
+            time.sleep(0.02)
+        self.assertEqual(fresh[-1]['result'], 'error')
+        self.assertIn('ClearPass', fresh[-1]['detail'])
+
+    def test_lab_ca_is_returned_and_not_required_to_stay(self):
+        status, content_type, body = self._request('POST', '/api/lab-ca', {})
+        self.assertEqual(status, 200)
+        self.assertIn('json', content_type)
+        ca = json.loads(body)
+        self.assertIn('BEGIN CERTIFICATE', ca['cert'])
+        self.assertIn('PRIVATE KEY', ca['key'])
+        status, _, body = self._request('POST', '/api/issue-cert', {
+            'caCert': ca['cert'],
+            'caKey': ca['key'],
+            'commonName': 'zemerick',
+            'kind': 'user',
+        })
+        self.assertEqual(status, 200)
+        issued = json.loads(body)
+        self.assertIn('BEGIN CERTIFICATE', issued['cert'])
+        self.assertIn('CN=zemerick', issued['subject'])
+        status, _, body = self._request('POST', '/api/issue-cert', {
+            'caCert': ca['cert'],
+            'caKey': 'not-a-key',
+            'commonName': 'zemerick',
+            'kind': 'user',
+        })
+        self.assertEqual(status, 400)
+        self.assertIn('error', json.loads(body))
+
+    def test_play_and_stop_roundtrip(self):
+        status, _, body = self._request('POST', '/api/play', {
+            'target': {'host': '192.0.2.1', 'radiusSecret': 'lab'},
+            'cues': [],
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)['playing'])
+        status, _, body = self._request('POST', '/api/stop', {})
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)['playing'])
+
+    def test_bad_shapes_are_rejected(self):
+        status, _, _ = self._request('POST', '/api/once', {'target': [], 'cue': {}})
+        self.assertEqual(status, 400)
+        status, _, _ = self._request('POST', '/api/play', {'target': {}, 'cues': {}})
+        self.assertEqual(status, 400)
+
+    def test_static_path_cannot_leave_the_sheet(self):
+        status, _, body = self._request('GET', '/../server.py')
+        self.assertEqual(status, 404)
+        self.assertNotIn(b'shared secret', body.lower())
+
+
+if __name__ == '__main__':
+    unittest.main()

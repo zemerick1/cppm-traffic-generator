@@ -1,0 +1,5 @@
+.git
+**/__pycache__
+**/*.pyc
+**/.DS_Store
+patch-oneview-pdfparse.ps1
