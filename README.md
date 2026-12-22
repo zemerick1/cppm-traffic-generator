@@ -13,6 +13,7 @@ On ClearPass, add one network device for the address these packets will come fro
 
 ```bash
 git clone https://github.com/zemerick1/cppm-traffic-generator.git
+cd cppm-traffic-generator
 docker compose up --build
 ```
 
