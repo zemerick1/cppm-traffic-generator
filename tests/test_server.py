@@ -55,6 +55,7 @@ class ServerTests(unittest.TestCase):
         self.assertIn('PEAP-MSCHAPv2', script_text)
         self.assertIn('EAP-TLS', script_text)
         self.assertIn('Remove lab CA', text)
+        self.assertIn('Listen for CoA', text)
 
     def test_missing_host_shows_on_the_tape(self):
         before = max([0] + [event['id'] for event in show.events_after(0)])
@@ -71,6 +72,16 @@ class ServerTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(fresh[-1]['result'], 'error')
         self.assertIn('ClearPass', fresh[-1]['detail'])
+
+    def test_coa_listener_stays_down_without_a_secret(self):
+        status, content_type, body = self._request('POST', '/api/coa', {
+            'target': {'coaListen': True, 'coaPort': 3799, 'radiusSecret': ''},
+        })
+        self.assertEqual(status, 200)
+        self.assertIn('json', content_type)
+        payload = json.loads(body)
+        self.assertFalse(payload['coaListening'])
+        self.assertEqual(payload['coaSessions'], 0)
 
     def test_lab_ca_is_returned_and_not_required_to_stay(self):
         status, content_type, body = self._request('POST', '/api/lab-ca', {})

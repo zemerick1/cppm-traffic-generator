@@ -527,9 +527,11 @@ def authenticate(target: dict, cue: dict) -> dict:
         'summary': summary,
         'identity': who,
     }
+    if summary['result'] == 'accept':
+        session = f'cue-{int(time.time())}-{os.urandom(3).hex()}'
+        outcome['acctSessionId'] = session
     if cue.get('accounting') and summary['result'] == 'accept':
         try:
-            session = f'cue-{int(time.time())}-{os.urandom(3).hex()}'
             acct = build_accounting(secret, cue, who, session, summary.get('class') or b'')
             acct_port = int(target.get('acctPort') or 1813)
             acct_reply = _exchange(host, acct_port, acct, timeout)

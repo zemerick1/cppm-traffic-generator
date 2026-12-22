@@ -5,12 +5,14 @@ import hmac
 import socket
 import struct
 import sys
+import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 
 import certs
+import coa
 import peap
 import radius_client as radius
 import show
@@ -293,6 +295,136 @@ class ShowTests(unittest.TestCase):
         self.assertEqual(fresh[0]['result'], 'error')
         self.assertIn('ClearPass', fresh[0]['detail'])
         self.assertGreater(fresh[0]['epoch'], 0)
+
+
+class CoaTests(unittest.TestCase):
+    def tearDown(self):
+        coa.configure('', 0, False, None)
+        coa.clear()
+
+    def _assert_signed(self, reply, request_auth, secret):
+        packet = bytearray(reply)
+        saved = bytes(packet[4:20])
+        offset = 20
+        ma_at = None
+        while offset + 2 <= len(packet):
+            if packet[offset] == 80:
+                ma_at = offset
+                break
+            offset += packet[offset + 1]
+        saved_ma = bytes(packet[ma_at + 2:ma_at + 18])
+        packet[4:20] = request_auth
+        packet[ma_at + 2:ma_at + 18] = b'\x00' * 16
+        digest = hmac.new(secret, packet, hashlib.md5).digest()
+        packet[ma_at + 2:ma_at + 18] = saved_ma
+        expect = hashlib.md5(bytes(packet) + secret).digest()
+        self.assertEqual(digest, saved_ma)
+        self.assertEqual(expect, saved)
+
+    def test_ack_matches_a_calling_station_in_another_mac_format(self):
+        coa.remember({
+            'label': 'Employee 802.1X',
+            'username': 'zemerick',
+            'calling': 'AA-BB-CC-DD-EE-FF',
+            'nas_ip': '192.168.50.22',
+            'nas_port': '0',
+        })
+        role = b'guest'
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [
+            coa._attr(1, b'zemerick'),
+            coa._attr(31, b'aa:bb:cc:dd:ee:ff'),
+            coa._attr(26, struct.pack('!IBB', 14823, 1, 2 + len(role)) + role),
+            coa._attr(33, b'proxy-1'),
+        ])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.COA_ACK)
+        self.assertEqual(reply[1], packet[1])
+        self.assertEqual(event['result'], 'accept')
+        self.assertEqual(event['username'], 'zemerick')
+        self.assertIn('Employee 802.1X', event['detail'])
+        self.assertIn('guest', event['detail'])
+        self._assert_signed(reply, packet[4:20], b'lab-secret')
+        attrs = dict(radius.parse_attributes(reply))
+        self.assertEqual(attrs[33], b'proxy-1')
+        self.assertNotIn(101, attrs)
+
+    def test_bad_secret_gets_no_reply(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-FF'})
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [
+            coa._attr(1, b'zemerick'),
+            coa._attr(31, b'AA-BB-CC-DD-EE-FF'),
+        ])
+        reply, event = coa.decide(packet, 'other-secret')
+        self.assertIsNone(reply)
+        self.assertEqual(event['result'], 'error')
+        self.assertIn('authenticator', event['detail'])
+
+    def test_unknown_session_naks(self):
+        packet = coa.build_request(coa.DISCONNECT_REQUEST, 'lab-secret', [coa._attr(1, b'nobody')])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.DISCONNECT_NAK)
+        self.assertIn('no matching', event['detail'])
+        cause = dict(radius.parse_attributes(reply))[101]
+        self.assertEqual(struct.unpack('!I', cause)[0], 503)
+
+    def test_disconnect_forgets_the_session(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AABBCCDDEEFF'})
+        packet = coa.build_request(coa.DISCONNECT_REQUEST, 'lab-secret', [
+            coa._attr(31, b'aa-bb-cc-dd-ee-ff'),
+        ])
+        reply, _event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.DISCONNECT_ACK)
+        again, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(again[0], coa.DISCONNECT_NAK)
+        self.assertIn('no matching', event['detail'])
+
+    def test_two_sessions_need_a_calling_station(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-01'})
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-02'})
+        broad = coa.build_request(coa.COA_REQUEST, 'lab-secret', [coa._attr(1, b'zemerick')])
+        reply, event = coa.decide(broad, 'lab-secret')
+        self.assertEqual(reply[0], coa.COA_NAK)
+        self.assertIn('2 sessions', event['detail'])
+        cause = dict(radius.parse_attributes(reply))[101]
+        self.assertEqual(struct.unpack('!I', cause)[0], 508)
+        narrow = coa.build_request(coa.COA_REQUEST, 'lab-secret', [
+            coa._attr(1, b'zemerick'),
+            coa._attr(31, b'AA:BB:CC:DD:EE:02'),
+        ])
+        reply2, event2 = coa.decide(narrow, 'lab-secret')
+        self.assertEqual(reply2[0], coa.COA_ACK)
+        self.assertEqual(event2['result'], 'accept')
+
+    def test_a_request_without_an_identity_is_a_nak(self):
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-FF', 'nas_ip': '10.0.0.1'})
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [coa._attr(4, socket.inet_aton('10.0.0.1'))])
+        reply, event = coa.decide(packet, 'lab-secret')
+        self.assertEqual(reply[0], coa.COA_NAK)
+        cause = dict(radius.parse_attributes(reply))[101]
+        self.assertEqual(struct.unpack('!I', cause)[0], 402)
+        self.assertIn('calling station', event['detail'])
+
+    def test_listener_answers_udp(self):
+        events = []
+        coa.remember({'username': 'zemerick', 'calling': 'AA-BB-CC-DD-EE-FF', 'label': 'Wireless'})
+        coa.configure('lab-secret', 0, True, events.append)
+        port = coa.status()['port']
+        self.assertGreater(port, 0)
+        packet = coa.build_request(coa.COA_REQUEST, 'lab-secret', [coa._attr(31, b'AA-BB-CC-DD-EE-FF')])
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(2)
+            sock.sendto(packet, ('127.0.0.1', port))
+            reply, _addr = sock.recvfrom(4096)
+        finally:
+            sock.close()
+        self.assertEqual(reply[0], coa.COA_ACK)
+        for _ in range(20):
+            if events:
+                break
+            time.sleep(0.05)
+        self.assertEqual(events[0]['result'], 'accept')
+        self.assertEqual(events[0]['username'], 'zemerick')
 
 
 if __name__ == '__main__':

@@ -14,6 +14,8 @@ const state = {
     acctPort: 1813,
     tacacsKey: '',
     tacacsPort: 49,
+    coaPort: 3799,
+    coaListen: true,
     caPem: '',
     labCaCert: '',
     labCaKey: '',
@@ -239,7 +241,7 @@ function load() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE) || 'null');
     if (!saved) return;
-    ['host', 'timeoutSec', 'radiusSecret', 'radiusPort', 'acctPort', 'tacacsKey', 'tacacsPort', 'caPem', 'labCaCert', 'labCaKey'].forEach((key) => {
+    ['host', 'timeoutSec', 'radiusSecret', 'radiusPort', 'acctPort', 'tacacsKey', 'tacacsPort', 'coaPort', 'coaListen', 'caPem', 'labCaCert', 'labCaKey'].forEach((key) => {
       if (saved.target && saved.target[key] !== undefined) state.target[key] = saved.target[key];
     });
     if (Array.isArray(saved.cues) && saved.cues.length) state.cues = saved.cues.map(revive);
@@ -259,6 +261,8 @@ function persist() {
       acctPort: state.target.acctPort,
       tacacsKey: state.target.tacacsKey,
       tacacsPort: state.target.tacacsPort,
+      coaPort: state.target.coaPort,
+      coaListen: state.target.coaListen !== false,
       caPem: state.target.caPem,
       labCaCert: state.target.labCaCert,
       labCaKey: state.target.labCaKey,
@@ -288,6 +292,8 @@ function targetPayload() {
     radiusPort: Number(state.target.radiusPort) || 1812,
     acctPort: Number(state.target.acctPort) || 1813,
     tacacsPort: Number(state.target.tacacsPort) || 49,
+    coaPort: Number(state.target.coaPort) || 3799,
+    coaListen: state.target.coaListen !== false,
     timeoutMs: Math.round((Number(state.target.timeoutSec) || 8) * 1000),
     radiusSecret: state.target.radiusSecret || '',
     tacacsKey: state.target.tacacsKey || '',
@@ -1119,8 +1125,23 @@ async function poll() {
   }
 }
 
+let coaTimer = null;
+
+function scheduleCoa() {
+  clearTimeout(coaTimer);
+  coaTimer = setTimeout(armCoa, 300);
+}
+
+async function armCoa() {
+  try {
+    await post('/api/coa', { target: targetPayload() });
+  } catch (err) {
+    if (!state.offline) setError(err.message);
+  }
+}
+
 function bindTarget() {
-  const fields = ['host', 'timeoutSec', 'radiusSecret', 'radiusPort', 'acctPort', 'tacacsKey', 'tacacsPort', 'caPem'];
+  const fields = ['host', 'timeoutSec', 'radiusSecret', 'radiusPort', 'acctPort', 'tacacsKey', 'tacacsPort', 'coaPort', 'caPem'];
   fields.forEach((key) => {
     const node = document.getElementById(key);
     node.value = state.target[key] == null ? '' : state.target[key];
@@ -1128,7 +1149,15 @@ function bindTarget() {
       state.target[key] = node.value;
       setError('');
       persist();
+      if (key === 'radiusSecret' || key === 'coaPort') scheduleCoa();
     });
+  });
+  const listen = document.getElementById('coaListen');
+  listen.checked = state.target.coaListen !== false;
+  listen.addEventListener('change', () => {
+    state.target.coaListen = listen.checked;
+    persist();
+    scheduleCoa();
   });
 }
 
@@ -1218,6 +1247,7 @@ function bindLabCa() {
 
 load();
 bindTarget();
+scheduleCoa();
 bindLabCa();
 loadAttributeNames();
 bindAdd();

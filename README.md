@@ -54,6 +54,14 @@ The RADIUS secret, TACACS+ key, passwords, the lab CA, and client certificates a
 - `service=shell` is added when the arguments do not already set a service.
 - Privilege 15 is administrators. The client port defaults to `vty0`.
 
+## CoA and Disconnect
+
+After an Access-Accept the generator remembers the session: username, calling station, NAS values, and the accounting session id when accounting was sent. It listens on UDP 3799 and answers CoA-Request and Disconnect-Request with the RADIUS secret.
+
+ClearPass has to send those packets to the address it sees the Access-Request come from. NAS-IP-Address does not choose that address. Set the network device's RADIUS dynamic-authorization port to 3799, the same secret as authentication.
+
+A Disconnect-ACK forgets the session. A CoA-ACK keeps it and shows the attributes ClearPass sent, including a new role. There is no station to reauthorize. The ACK is what ClearPass records. If several remembered sessions match, the NAK says to include a calling station or session id. Uncheck Listen for CoA to close the port.
+
 ## Timers
 
 Timeout, seconds is how long one exchange waits for a reply. The default is 8. It is sent when you press Play or Update. The every box on a request is how often Play starts a new attempt. TACACS+ defaults to 20 seconds and wireless RADIUS to 8. The shortest interval is 3 seconds.
@@ -62,4 +70,4 @@ Play captures the sheet when you press it. Update sends the edited sheet into a 
 
 ## TODO
 
-RadSec, packet capture, holding a session open for CoA, TACACS+ single-connect, and unencrypted TACACS+ bodies. MPSK on ClearPass is a MAC-auth result. This does not run a WPA handshake.
+RadSec, packet capture, TACACS+ single-connect, and unencrypted TACACS+ bodies. MPSK on ClearPass is a MAC-auth result. This does not run a WPA handshake.

@@ -365,6 +365,8 @@ h2 {
   color: var(--ink);
 }
 
+.sheet > .check { margin-top: 10px; }
+
 .check input { width: auto; margin: 0; }
 
 .checks {

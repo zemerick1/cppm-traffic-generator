@@ -42,7 +42,14 @@
           <label class="field">TACACS+ port
             <input id="tacacsPort" name="tacacsPort" inputmode="numeric" value="49">
           </label>
+          <label class="field">CoA port
+            <input id="coaPort" name="coaPort" inputmode="numeric" value="3799">
+          </label>
         </div>
+        <label class="check">
+          <input id="coaListen" type="checkbox" checked>
+          Listen for CoA and Disconnect. Sessions stay after Access-Accept.
+        </label>
         <details class="more">
           <summary>Server certificate</summary>
           <label class="field">CA certificate, PEM
@@ -59,7 +66,7 @@
           </div>
           <p class="note">The CA is saved in this browser. Download it and add it to the ClearPass Trust List with Usage set to EAP. Issue a user or machine certificate from a request once the CA exists. Remove lab CA deletes it from this browser. ClearPass keeps trusting it until you delete it there.</p>
         </details>
-        <p class="note">ClearPass identifies the device by the address it sees these packets come from, plus the secret above. NAS-IP-Address is only an attribute inside the request. The secret, the TACACS+ key, passwords, the lab CA, and client certificates are saved in this browser.</p>
+        <p class="note">ClearPass identifies the device by the address it sees these packets come from, plus the secret above. NAS-IP-Address is only an attribute inside the request. CoA and Disconnect are answered on the CoA port at that same address. The secret, the TACACS+ key, passwords, the lab CA, and client certificates are saved in this browser.</p>
       </section>
       <section aria-labelledby="show-heading">
         <div class="section-head">
