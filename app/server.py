@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import capture
 import certs
 import show
 
@@ -60,7 +61,21 @@ class Handler(BaseHTTPRequestHandler):
                 after = int((query.get('after') or ['0'])[0] or 0)
             except ValueError:
                 after = 0
-            self._json(200, {'events': show.events_after(after), **show.status()})
+            self._json(200, {
+                'events': show.events_after(after),
+                'capture': capture.count(),
+                **show.status(),
+            })
+            return
+        if parsed.path == '/api/capture.pcap':
+            body = capture.build()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/vnd.tcpdump.pcap')
+            self.send_header('Content-Disposition', 'attachment; filename="clearpass-traffic.pcap"')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         rel = 'index.html' if parsed.path == '/' else parsed.path.lstrip('/')
         if not rel or '..' in Path(rel).parts:
@@ -119,6 +134,10 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == '/api/stop':
             show.stop()
             self._json(200, {'ok': True, **show.status()})
+            return
+        if parsed.path == '/api/capture/clear':
+            capture.clear()
+            self._json(200, {'ok': True, 'capture': capture.count()})
             return
         if parsed.path == '/api/coa':
             target = data.get('target')

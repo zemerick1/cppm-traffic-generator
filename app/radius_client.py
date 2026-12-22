@@ -16,6 +16,8 @@ import struct
 import time
 from pathlib import Path
 
+import capture
+
 ACCESS_REQUEST = 1
 ACCESS_ACCEPT = 2
 ACCESS_REJECT = 3
@@ -623,21 +625,38 @@ def identity_for(cue: dict) -> dict:
     }
 
 
+def _capture_ip(host: str) -> str:
+    """IPv4 for the pcap. sendto accepts a hostname; the file needs an address."""
+    try:
+        return socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)[0][4][0]
+    except OSError:
+        return host
+
+
 def _exchange(host: str, port: int, packet: bytes, timeout: float, attempts: int = 2) -> bytes:
     identifier = packet[1]
     last_error = 'No reply.'
+    dest_ip = _capture_ip(host)
     for _ in range(attempts):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.settimeout(timeout)
             sock.sendto(packet, (host, port))
+            try:
+                local = sock.getsockname()
+            except OSError:
+                local = ('0.0.0.0', 0)
+            # sendto does not fill in the source. getsockname stays 0.0.0.0.
+            src_ip, src_port = capture.endpoint(local[0], local[1], dest_ip)
+            capture.note(src_ip, src_port, dest_ip, port, packet)
             started = time.monotonic()
             while time.monotonic() - started < timeout:
                 try:
-                    data, _ = sock.recvfrom(4096)
+                    data, addr = sock.recvfrom(4096)
                 except socket.timeout:
                     last_error = f'No reply from {host}:{port}.'
                     break
+                capture.note(addr[0], addr[1], src_ip, src_port, data)
                 if len(data) >= 20 and data[1] == identifier:
                     return data
         except OSError as err:

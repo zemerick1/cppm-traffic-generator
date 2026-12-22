@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
 
+import capture
 import show
 from server import Handler
 
@@ -56,6 +57,9 @@ class ServerTests(unittest.TestCase):
         self.assertIn('EAP-TLS', script_text)
         self.assertIn('Remove lab CA', text)
         self.assertIn('Listen for CoA', text)
+        self.assertIn('Download capture', text)
+        self.assertIn('/api/capture.pcap', script_text)
+        self.assertIn('/api/capture/clear', script_text)
 
     def test_missing_host_shows_on_the_tape(self):
         before = max([0] + [event['id'] for event in show.events_after(0)])
@@ -108,6 +112,33 @@ class ServerTests(unittest.TestCase):
         })
         self.assertEqual(status, 400)
         self.assertIn('error', json.loads(body))
+
+    def test_capture_downloads_and_clears(self):
+        capture.clear()
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        conn.request('GET', '/api/capture.pcap')
+        res = conn.getresponse()
+        body = res.read()
+        disposition = res.getheader('Content-Disposition')
+        cache = res.getheader('Cache-Control')
+        content_type = res.getheader('Content-Type')
+        conn.close()
+        self.assertEqual(res.status, 200)
+        self.assertIn('pcap', content_type)
+        self.assertIn('clearpass-traffic.pcap', disposition)
+        self.assertEqual(cache, 'no-store')
+        self.assertEqual(body[:4], b'\xd4\xc3\xb2\xa1')
+        self.assertEqual(len(body), 24)
+        capture.note('192.168.1.54', 44000, '192.168.1.10', 1812, b'\x01\x01\x00\x14' + b'\x22' * 16)
+        status, _, raw = self._request('GET', '/api/events?after=0')
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(json.loads(raw)['capture'], 1)
+        status, _, raw = self._request('POST', '/api/capture/clear', {})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)['capture'], 0)
+        status, _, raw = self._request('GET', '/api/capture.pcap')
+        self.assertEqual(status, 200)
+        self.assertEqual(len(raw), 24)
 
     def test_play_and_stop_roundtrip(self):
         status, _, body = self._request('POST', '/api/play', {

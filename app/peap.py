@@ -6,13 +6,16 @@ EAP-TLS, and TEAP, which is the part that is not worth reimplementing.
 
 import os
 import re
+import select
 import shutil
 import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
+import capture
 from radius_client import (
     ARUBA, ARUBA_ESSID, ARUBA_PORT_ID, _attr, attribute_dictionary, describe,
     eapol_arguments, exchange_side, finish_accounting, format_mac, identity_for,
@@ -60,13 +63,15 @@ def _needs_machine_cert(cue: dict) -> bool:
     )
 
 
-def _arguments(target: dict, cue: dict, who: dict, conf_path: str) -> list[str]:
+def _arguments(target: dict, cue: dict, who: dict, conf_path: str, auth_host: str = '', auth_port: int = 0) -> list[str]:
     mac = who['calling'] or '02:00:00:00:00:01'
     colon = format_mac(mac, 'aa:bb:cc:dd:ee:ff')
     timeout = max(5, int((float(target.get('timeoutMs') or 8000) / 1000) + 10))
+    host = auth_host or target['host']
+    port = auth_port or int(target.get('radiusPort') or 1812)
     cmd = [
-        BINARY, '-c', conf_path, '-a', target['host'],
-        '-p', str(int(target.get('radiusPort') or 1812)),
+        BINARY, '-c', conf_path, '-a', host,
+        '-p', str(port),
         '-s', target.get('radiusSecret') or '',
         '-t', str(timeout),
         '-M', colon,
@@ -304,6 +309,75 @@ def _material(directory: str, name: str, text: str) -> str:
     return path
 
 
+class _RadiusRelay:
+    """Carry eapol_test's RADIUS to ClearPass and remember each datagram.
+
+    eapol_test opens its own socket, so those Access-Requests never reached
+    the capture. The RADIUS bytes are forwarded as-is. The packet ClearPass
+    receives still comes from this host.
+    """
+
+    def __init__(self, host: str, port: int):
+        self.local = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.peer = None
+        self.stop = threading.Event()
+        self.thread = None
+        try:
+            self.local.bind(('127.0.0.1', 0))
+            self.up.connect((host, int(port)))
+        except OSError as err:
+            self.local.close()
+            self.up.close()
+            raise RuntimeError(f'Could not relay RADIUS to {host}:{port}: {err}') from err
+        self.port = self.local.getsockname()[1]
+        remote = self.up.getpeername()
+        local = self.up.getsockname()
+        self.dst_ip = remote[0]
+        self.dst_port = remote[1]
+        self.src_ip, self.src_port = capture.endpoint(local[0], local[1], remote[0])
+        self.thread = threading.Thread(target=self._run, name='radius-relay', daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(2)
+        for sock in (self.local, self.up):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                ready, _, _ = select.select([self.local, self.up], [], [], 0.3)
+            except OSError:
+                return
+            if self.local in ready:
+                try:
+                    data, addr = self.local.recvfrom(65535)
+                    self.peer = addr
+                    self.up.send(data)
+                except OSError:
+                    data = b''
+                if data:
+                    capture.note(self.src_ip, self.src_port, self.dst_ip, self.dst_port, data)
+            if self.up in ready:
+                try:
+                    reply = self.up.recv(65535)
+                except OSError:
+                    reply = b''
+                if reply:
+                    capture.note(self.dst_ip, self.dst_port, self.src_ip, self.src_port, reply)
+                    if self.peer:
+                        try:
+                            self.local.sendto(reply, self.peer)
+                        except OSError:
+                            pass
+
+
 def authenticate(target: dict, cue: dict) -> dict:
     label = method_label(cue)
     if not os.path.isfile(BINARY) or not os.access(BINARY, os.X_OK):
@@ -335,13 +409,17 @@ def authenticate(target: dict, cue: dict) -> dict:
         conf_path = os.path.join(directory, 'eap.conf')
         with open(conf_path, 'w', encoding='utf-8') as handle:
             handle.write(_config(who, cue, paths))
-        proc = subprocess.run(
-            _arguments(target, cue, who, conf_path),
-            capture_output=True,
-            text=True,
-            timeout=max(20, int((float(target.get('timeoutMs') or 8000) / 1000) + 20)),
-            check=False,
-        )
+        relay = _RadiusRelay(target['host'], int(target.get('radiusPort') or 1812))
+        try:
+            proc = subprocess.run(
+                _arguments(target, cue, who, conf_path, '127.0.0.1', relay.port),
+                capture_output=True,
+                text=True,
+                timeout=max(20, int((float(target.get('timeoutMs') or 8000) / 1000) + 20)),
+                check=False,
+            )
+        finally:
+            relay.close()
     elapsed = int((time.monotonic() - started) * 1000)
     output = (proc.stdout or '') + '\n' + (proc.stderr or '')
     success = '\nSUCCESS\n' in f'\n{output}\n' or output.strip().endswith('SUCCESS')

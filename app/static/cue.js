@@ -1091,6 +1091,15 @@ function renderHit(event) {
   return row;
 }
 
+function paintCapture(count) {
+  const n = Number(count) || 0;
+  const download = document.getElementById('capture-download');
+  const clear = document.getElementById('capture-clear');
+  download.disabled = n === 0;
+  clear.disabled = n === 0;
+  download.textContent = n === 0 ? 'Download capture' : 'Download capture (' + n + ')';
+}
+
 function paintCounts() {
   const counts = { accept: 0, reject: 0, error: 0, challenge: 0 };
   tape.forEach((event) => {
@@ -1137,6 +1146,7 @@ async function poll() {
     }
     state.playing = Boolean(data.playing);
     paintLive();
+    if (typeof data.capture === 'number') paintCapture(data.capture);
     if (data.events && data.events.length) appendEvents(data.events);
   } catch (err) {
     if (!state.offline) {
@@ -1277,5 +1287,19 @@ bindAdd();
 renderCues();
 document.getElementById('play').addEventListener('click', onPlay);
 document.getElementById('stop').addEventListener('click', onStop);
+document.getElementById('capture-download').addEventListener('click', () => {
+  const link = el('a', { href: '/api/capture.pcap?t=' + Date.now(), download: 'clearpass-traffic.pcap' });
+  document.body.append(link);
+  link.click();
+  link.remove();
+});
+document.getElementById('capture-clear').addEventListener('click', async () => {
+  try {
+    const data = await post('/api/capture/clear', {});
+    paintCapture(data.capture || 0);
+  } catch (err) {
+    setError(err.message);
+  }
+});
 poll();
 setInterval(poll, 1000);

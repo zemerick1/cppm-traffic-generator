@@ -196,6 +196,17 @@ h2 {
   margin-bottom: 10px;
 }
 
+.tape-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.tape-actions .tally { margin: 0; }
+
+.tape-actions button { padding: 4px 10px; }
+
 .grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

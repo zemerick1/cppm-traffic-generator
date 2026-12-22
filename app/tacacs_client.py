@@ -10,6 +10,8 @@ import os
 import socket
 import struct
 
+import capture
+
 AUTHEN = 0x01
 AUTHOR = 0x02
 ACCT = 0x03
@@ -130,11 +132,23 @@ class _Conn:
         except OSError:
             pass
 
+    def _remember(self, packet: bytes, outgoing: bool):
+        try:
+            local = self.sock.getsockname()
+            peer = self.sock.getpeername()
+        except OSError:
+            return
+        if outgoing:
+            capture.note(local[0], local[1], peer[0], peer[1], packet, 'tcp')
+        else:
+            capture.note(peer[0], peer[1], local[0], local[1], packet, 'tcp')
+
     def send(self, packet: bytes):
         try:
             self.sock.sendall(packet)
         except OSError as err:
             raise _tacacs_io(self.host, self.port, err, connected=True, timeout=self.timeout) from err
+        self._remember(packet, outgoing=True)
 
     def read(self) -> bytes:
         try:
@@ -155,6 +169,7 @@ class _Conn:
             raise _tacacs_io(self.host, self.port, err, connected=True, timeout=self.timeout) from err
         packet = self.buf[:HEADER + length]
         self.buf = self.buf[HEADER + length:]
+        self._remember(packet, outgoing=False)
         return packet
 
 

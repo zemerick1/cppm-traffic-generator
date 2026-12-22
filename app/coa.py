@@ -18,6 +18,7 @@ import socket
 import struct
 import threading
 
+import capture
 from radius_client import exchange_side, parse_attributes, sign_message_authenticator, summarize_reply
 
 DISCONNECT_REQUEST = 40
@@ -434,6 +435,14 @@ def _serve(sock, generation: int, secret: str, on_event, bound_port: int):
             continue
         except OSError:
             return
+        try:
+            local = sock.getsockname()
+        except OSError:
+            local = ('0.0.0.0', bound_port)
+        # The listener is bound to 0.0.0.0, so getsockname is not the address
+        # ClearPass sent the packet to.
+        src_ip, src_port = capture.endpoint(local[0], local[1], addr[0])
+        capture.note(addr[0], addr[1], src_ip, src_port, data)
         reply, event = decide(data, secret)
         if event is not None:
             event = dict(event)
@@ -451,6 +460,8 @@ def _serve(sock, generation: int, secret: str, on_event, bound_port: int):
                 sock.sendto(reply, addr)
             except OSError:
                 pass
+            else:
+                capture.note(src_ip, src_port, addr[0], addr[1], reply)
 
 
 def _emit_error(text: str):
