@@ -7,6 +7,7 @@
 # pull-requests: write (set below). Fork PRs from outside the repo
 # will not receive XAI_API_KEY (GitHub hides secrets on fork
 # pull_request events).
+# A non-draft pull request from this repository is enough to run the review.
 
 name: grok-review
 
