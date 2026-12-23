@@ -86,4 +86,6 @@ Play captures the sheet when you press it. Update sends the edited sheet into a 
 
 ## TODO
 
+Top priority: Cert customization for both user and machine.
+
 RadSec, TACACS+ single-connect, and unencrypted TACACS+ bodies. MPSK on ClearPass is a MAC-auth result. This does not run a WPA handshake.
