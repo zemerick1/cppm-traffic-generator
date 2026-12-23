@@ -783,7 +783,7 @@ function attrEditor(cue) {
     persist();
   });
   draw();
-  return el('div', { class: 'attrs' }, [
+  return el('div', { class: 'extra-attrs' }, [
     el('p', { class: 'note' }, [
       'Extra RADIUS attributes, on top of the fields above. IETF, Aruba, HPE, Cisco, and Juniper names are in the list.',
     ]),

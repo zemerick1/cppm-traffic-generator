@@ -60,6 +60,12 @@ class ServerTests(unittest.TestCase):
         self.assertIn('Download capture', text)
         self.assertIn('/api/capture.pcap', script_text)
         self.assertIn('/api/capture/clear', script_text)
+        self.assertIn("class: 'extra-attrs'", script_text)
+        status, _, css = self._request('GET', '/cue.css')
+        self.assertEqual(status, 200)
+        # The tape grid must not apply to the extra-attribute editor.
+        # That rule collapsed the value box next to the attribute menu.
+        self.assertIn('dl.attrs > div', css.decode('utf-8'))
 
     def test_missing_host_shows_on_the_tape(self):
         before = max([0] + [event['id'] for event in show.events_after(0)])

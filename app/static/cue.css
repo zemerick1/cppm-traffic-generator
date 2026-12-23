@@ -464,7 +464,10 @@ h2 {
   font-weight: 650;
 }
 
-.attrs div {
+/* The extra-attribute editor is a plain div. This grid is only for the
+   tape's name and value pairs. Applied to every div under .attrs, it
+   collapsed the value box next to the attribute menu. */
+dl.attrs > div {
   display: grid;
   grid-template-columns: minmax(11rem, 16rem) minmax(0, 1fr);
   gap: 8px;
